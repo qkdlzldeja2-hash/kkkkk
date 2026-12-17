@@ -246,16 +246,27 @@ KRMC_MAP_URL = f"{KRMC_BASE_URL}/krmc/member/cty_getRmcMap"
 KRMC_INFO_URL = f"{KRMC_BASE_URL}/krmc/member/cty_getRmcInfo"
 
 
+def _extract_krmc_url(html: str, endpoint_name: str, default_url: str) -> str:
+    """HTML 스크립트 내 실제 URL(;jsessionid 포함)을 동적으로 추출합니다."""
+    m = re.search(rf'["\'](/krmc/member/{endpoint_name}[^"\']*)["\']', html)
+    if m:
+        return f"{KRMC_BASE_URL}{m.group(1)}"
+    return default_url
+
+
 def fetch_krmc_remicon_sources(
     site_lat: float,
     site_lng: float,
     radius_km: float,
+    api: Optional["KakaoAPIClient"] = None,
+    site_sido: str = "",
     timeout: int = 15,
 ) -> Tuple[List[MaterialSource], Optional[str]]:
     """
     한국레미콘공업협동조합연합회 전국레미콘업체현황 사이트에서
-    반경 내 공식 레미콘 조합원사(생산공장) 목록을 실시간으로 가져옵니다.
-    반환값: (MaterialSource 리스트, 오류 메시지 또는 None)
+    반경 내 공식 레미콘 조합원사(생산공장) 목록을 가져옵니다.
+    1차: cty_getRmcMap(좌표 일괄 조회) 시도
+    2차: 404 등 실패 시 cty_getRmcInfo(지역 조합원 목록 테이블) + 카카오 지오코딩 자동 대체
     """
     session = requests.Session()
     session.headers.update(
@@ -268,9 +279,14 @@ def fetch_krmc_remicon_sources(
     )
 
     try:
-        # 1) 세션 쿠키(JSESSIONID) 확보
+        # 1) 페이지 접속해 세션 쿠키 및 실제 AJAX URL(;jsessionid 포함) 추출
         page_resp = session.get(KRMC_MAP_PAGE, timeout=timeout)
         page_resp.raise_for_status()
+        html = page_resp.text
+
+        list_url = _extract_krmc_url(html, "cty_getRmcList", KRMC_LIST_URL)
+        map_url = _extract_krmc_url(html, "cty_getRmcMap", KRMC_MAP_URL)
+        info_url = _extract_krmc_url(html, "cty_getRmcInfo", KRMC_INFO_URL)
 
         ajax_headers = {
             "Referer": KRMC_MAP_PAGE,
@@ -278,126 +294,205 @@ def fetch_krmc_remicon_sources(
             "X-Requested-With": "XMLHttpRequest",
         }
 
-        # 2) 전국 조합 목록에서 '전체(LTE=)' 파라미터 조회
-        list_resp = session.post(
-            KRMC_LIST_URL,
-            data={"rmcId": 977},
-            headers=ajax_headers,
-            timeout=timeout,
-        )
+        # 2) 전국 조합 목록 조회
+        list_resp = session.post(list_url, data={"rmcId": 977}, headers=ajax_headers, timeout=timeout)
         list_resp.raise_for_status()
         list_json = list_resp.json()
-        if str(list_json.get("rstCd")) != "200" or not list_json.get("dat"):
+        coops = list_json.get("dat", [])
+        if str(list_json.get("rstCd")) != "200" or not coops:
             return [], "레미콘연합회 조합 목록 응답이 비정상입니다."
 
-        all_opts = [x for x in list_json["dat"] if x.get("CPN_ID") == "LTE="]
-        target = all_opts[0] if all_opts else list_json["dat"][0]
+        all_opts = [x for x in coops if x.get("CPN_ID") == "LTE="]
+        target = all_opts[0] if all_opts else coops[0]
         cpn_id = target.get("CPN_ID", "LTE=")
         co_seq = target.get("CO_SEQ", "")
         li_tf = target.get("LI_TF", "")
 
-        # 3) 전국 레미콘 공장 좌표 일괄 조회
-        map_resp = session.post(
-            KRMC_MAP_URL,
-            data={
-                "companyId": cpn_id,
-                "searchCondText": "",
-                "coSeq": co_seq,
-                "liTF": li_tf,
-            },
-            headers=ajax_headers,
-            timeout=timeout,
-        )
-        map_resp.raise_for_status()
-        map_json = map_resp.json()
-        if str(map_json.get("rstCd")) != "200":
-            return [], "레미콘연합회 지도 좌표 응답이 비정상입니다."
+        # 3) 1차 시도: cty_getRmcMap 좌표 일괄 조회
+        map_data = None
+        try:
+            map_resp = session.post(
+                map_url,
+                data={
+                    "companyId": cpn_id,
+                    "searchCondText": "",
+                    "coSeq": co_seq,
+                    "liTF": li_tf,
+                },
+                headers=ajax_headers,
+                timeout=timeout,
+            )
+            if map_resp.ok:
+                mj = map_resp.json()
+                if str(mj.get("rstCd")) == "200" and mj.get("dat"):
+                    map_data = mj["dat"]
+        except requests.RequestException:
+            map_data = None
 
-        # 반경 내 후보만 1차 필터링
-        nearby_raw: List[Dict[str, Any]] = []
-        for row in map_json.get("dat", []):
-            lat = safe_float(row.get("CPN_LTTD"))
-            lng = safe_float(row.get("CPN_LGTD"))
-            if lat is None or lng is None or lat == 0 or lng == 0:
-                continue
-            dist = haversine_km(site_lat, site_lng, lat, lng)
-            if dist <= radius_km:
-                nearby_raw.append(
-                    {
-                        "name": str(row.get("CPN_NM") or "").strip(),
-                        "lat": lat,
-                        "lng": lng,
-                        "straight_km": round(dist, 2),
-                    }
-                )
-
-        if not nearby_raw:
-            return [], None
-
-        # 4) 반경 내 업체에 대해서만 주소·전화번호·팩스·대표자 상세 조회
         sources: List[MaterialSource] = []
-        for item in sorted(nearby_raw, key=lambda x: x["straight_km"]):
-            addr = ""
-            phone = ""
-            extra_parts: List[str] = []
 
-            try:
+        if map_data:
+            nearby_raw: List[Dict[str, Any]] = []
+            for row in map_data:
+                lat = safe_float(row.get("CPN_LTTD"))
+                lng = safe_float(row.get("CPN_LGTD"))
+                if lat is None or lng is None or lat == 0 or lng == 0:
+                    continue
+                dist = haversine_km(site_lat, site_lng, lat, lng)
+                if dist <= radius_km:
+                    nearby_raw.append(
+                        {
+                            "name": str(row.get("CPN_NM") or "").strip(),
+                            "lat": lat,
+                            "lng": lng,
+                            "straight_km": round(dist, 2),
+                        }
+                    )
+
+            for item in sorted(nearby_raw, key=lambda x: x["straight_km"]):
+                addr, phone, extra_parts = "", "", []
+                try:
+                    info_resp = session.post(
+                        info_url,
+                        data={
+                            "companyId": cpn_id,
+                            "start": 1,
+                            "length": 10,
+                            "searchCondText": item["name"],
+                            "CoSeq": co_seq,
+                            "LiTF": li_tf,
+                        },
+                        headers=ajax_headers,
+                        timeout=10,
+                    )
+                    if info_resp.ok:
+                        ij = info_resp.json()
+                        for info_row in ij.get("dat", []):
+                            if str(info_row.get("CPN_NM") or "").strip() == item["name"]:
+                                addr = str(info_row.get("CPN_ADDR") or "").strip()
+                                phone = str(info_row.get("CPN_TEL") or "").strip()
+                                fax = str(info_row.get("CPN_FAX") or "").strip()
+                                ceo = str(info_row.get("BS_NM") or "").strip()
+                                if ceo:
+                                    extra_parts.append(f"대표: {ceo}")
+                                if fax:
+                                    extra_parts.append(f"FAX: {fax}")
+                                break
+                except requests.RequestException:
+                    pass
+
+                kakao_map_link = f"https://map.kakao.com/link/map/{item['name']},{item['lat']},{item['lng']}"
+                sources.append(
+                    MaterialSource(
+                        category="레미콘",
+                        name=item["name"],
+                        address=addr or f"좌표({item['lat']:.5f}, {item['lng']:.5f})",
+                        lat=item["lat"],
+                        lng=item["lng"],
+                        phone=phone,
+                        source_type="레미콘연합회(공식)",
+                        place_url=kakao_map_link,
+                        straight_km=item["straight_km"],
+                        extra_note=" / ".join(extra_parts),
+                    )
+                )
+                time.sleep(0.03)
+            return sources, None
+
+        # 4) 2차 대체: cty_getRmcMap이 404일 때 cty_getRmcInfo(업체 목록 테이블) + 카카오 지오코딩 사용
+        if api is None:
+            return [], "레미콘연합회 지도 API(404) 대체 조회에 카카오 API 클라이언트가 필요합니다."
+
+        neighbors = get_neighbor_sidos(site_sido)
+        target_coops = []
+        for c in coops:
+            if c.get("CPN_ID") == "LTE=":
+                continue
+            cname = str(c.get("FULL_COMPANY_NM") or "")
+            if not neighbors or any(nb in cname for nb in neighbors):
+                target_coops.append(c)
+        if not target_coops:
+            target_coops = [target]
+
+        seen_rows = set()
+        for coop in target_coops:
+            page = 1
+            while page <= 15:
                 info_resp = session.post(
-                    KRMC_INFO_URL,
+                    info_url,
                     data={
-                        "companyId": cpn_id,
-                        "start": 1,
-                        "length": 10,
-                        "searchCondText": item["name"],
-                        "CoSeq": co_seq,
-                        "LiTF": li_tf,
+                        "companyId": coop.get("CPN_ID", "LTE="),
+                        "start": page,
+                        "length": 100,
+                        "searchCondText": "",
+                        "CoSeq": coop.get("CO_SEQ", ""),
+                        "LiTF": coop.get("LI_TF", ""),
                     },
                     headers=ajax_headers,
-                    timeout=10,
+                    timeout=timeout,
                 )
-                if info_resp.ok:
-                    info_json = info_resp.json()
-                    for info_row in info_json.get("dat", []):
-                        if str(info_row.get("CPN_NM") or "").strip() == item["name"]:
-                            addr = str(info_row.get("CPN_ADDR") or "").strip()
-                            phone = str(info_row.get("CPN_TEL") or "").strip()
-                            fax = str(info_row.get("CPN_FAX") or "").strip()
-                            ceo = str(info_row.get("BS_NM") or "").strip()
-                            if ceo:
-                                extra_parts.append(f"대표: {ceo}")
-                            if fax:
-                                extra_parts.append(f"FAX: {fax}")
-                            break
-                    if not addr and info_json.get("dat"):
-                        first = info_json["dat"][0]
-                        addr = str(first.get("CPN_ADDR") or "").strip()
-                        phone = str(first.get("CPN_TEL") or "").strip()
-            except requests.RequestException:
-                pass
+                if not info_resp.ok:
+                    break
+                ij = info_resp.json()
+                rows = ij.get("dat", [])
+                if not rows:
+                    break
 
-            kakao_map_link = (
-                f"https://map.kakao.com/link/map/{item['name']},{item['lat']},{item['lng']}"
-            )
-            sources.append(
-                MaterialSource(
-                    category="레미콘",
-                    name=item["name"],
-                    address=addr or f"좌표({item['lat']:.5f}, {item['lng']:.5f})",
-                    lat=item["lat"],
-                    lng=item["lng"],
-                    phone=phone,
-                    source_type="레미콘연합회(공식)",
-                    place_url=kakao_map_link,
-                    straight_km=item["straight_km"],
-                    extra_note=" / ".join(extra_parts),
-                )
-            )
-            time.sleep(0.03)
+                for row in rows:
+                    name = str(row.get("CPN_NM") or "").strip()
+                    addr = str(row.get("CPN_ADDR") or "").strip()
+                    if not name or not addr:
+                        continue
+                    key = (name, addr)
+                    if key in seen_rows:
+                        continue
+                    seen_rows.add(key)
 
+                    geo = api.geocode(addr)
+                    if not geo:
+                        continue
+                    dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
+                    if dist > radius_km:
+                        continue
+
+                    phone = str(row.get("CPN_TEL") or "").strip()
+                    fax = str(row.get("CPN_FAX") or "").strip()
+                    ceo = str(row.get("BS_NM") or "").strip()
+                    extra_parts = []
+                    if ceo:
+                        extra_parts.append(f"대표: {ceo}")
+                    if fax:
+                        extra_parts.append(f"FAX: {fax}")
+
+                    kakao_map_link = f"https://map.kakao.com/link/map/{name},{geo['lat']},{geo['lng']}"
+                    sources.append(
+                        MaterialSource(
+                            category="레미콘",
+                            name=name,
+                            address=addr,
+                            lat=geo["lat"],
+                            lng=geo["lng"],
+                            phone=phone,
+                            source_type="레미콘연합회(공식)",
+                            place_url=kakao_map_link,
+                            straight_km=round(dist, 2),
+                            extra_note=" / ".join(extra_parts),
+                        )
+                    )
+
+                tot_cnt = int(rows[0].get("TOT_CNT") or 0)
+                if page * 100 >= tot_cnt:
+                    break
+                page += 1
+                time.sleep(0.05)
+
+        api.save_cache()
+        if not sources:
+            return [], "레미콘연합회 목록 API에서 반경 내 업체를 찾지 못했습니다."
         return sources, None
 
     except requests.RequestException as exc:
-        return [], f"레미콘연합회(e-remicon.or.kr) 서버 연결 지연/차단: {exc}"
+        return [], f"레미콘연합회(e-remicon.or.kr) 서버 연결 오류: {exc}"
 
 
 # =============================================================================
@@ -1028,7 +1123,7 @@ def run_survey(args: argparse.Namespace) -> None:
     all_sources: List[MaterialSource] = []
     krmc_ok = False
     if args.use_krmc_remicon:
-        krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, args.radius_km)
+        krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, args.radius_km, api=api, site_sido=site_sido)
         if krmc_err:
             print(f"[안내] {krmc_err} -> 카카오맵 검색으로 대체합니다.")
         else:

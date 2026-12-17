@@ -139,7 +139,7 @@ def run_survey_pipeline(
         krmc_succeeded = False
         if use_krmc_remicon and "레미콘" in selected_categories and not public_csv_only:
             st.write("2/5 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 레미콘 공장 조회 중...")
-            krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, radius_km)
+            krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, radius_km, api=api, site_sido=site_sido)
             if krmc_err:
                 krmc_warning = krmc_err
                 st.warning(f"레미콘연합회 서버 연결에 실패해 카카오맵 제조공장 검색으로 자동 대체합니다. ({krmc_err})")
