@@ -406,6 +406,8 @@ with st.sidebar:
     bundled_agris_path = find_bundled_db_file("agris_db")
     if bundled_agris_path is not None:
         st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
+    if use_krmc_remicon:
+        st.success("한국레미콘공업협동조합 연합회 내장 DB 자동 연결됨")
     bundled_tocycle_path = find_bundled_db_file("tocycle_db")
     if bundled_tocycle_path is not None:
         st.success(f"토싸이클 내장 DB 자동 연결됨 ({bundled_tocycle_path.name})")
