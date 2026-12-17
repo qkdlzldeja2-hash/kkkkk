@@ -16,6 +16,7 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any, Dict, List, Optional, Tuple
 
 import folium
@@ -1280,6 +1281,7 @@ def load_ascon_file(
                 lng=geo["lng"],
                 phone=phone,
                 source_type="아스콘연합회(공식DB)",
+                place_url=f"https://map.kakao.com/link/map/{quote(name.replace(',', ' '))},{geo['lat']},{geo['lng']}",
                 straight_km=round(dist, 2),
             )
         )
@@ -1347,6 +1349,7 @@ def load_remicon_file(
                 lat=geo["lat"],
                 lng=geo["lng"],
                 source_type="전국등록공장(레미콘DB)",
+                place_url=f"https://map.kakao.com/link/map/{quote(name.replace(',', ' '))},{geo['lat']},{geo['lng']}",
                 straight_km=round(dist, 2),
                 extra_note=" / ".join(note_parts),
             )
@@ -1526,7 +1529,7 @@ def export_excel(
                 item.permit_purpose,
                 item.permit_area_m2,
                 item.permit_volume,
-                "지도보기" if item.place_url else "",
+                "지도보기" if (item.place_url or (item.lat and item.lng)) else "",
                 item.extra_note,
             ]
             for c_idx, val in enumerate(values, start=1):
@@ -1545,8 +1548,13 @@ def export_excel(
                         cell.fill = warn_fill
                     elif str(val).startswith("부적합") or str(val).startswith("원거리"):
                         cell.fill = bad_fill
-                if c_idx == 13 and item.place_url:
-                    cell.hyperlink = item.place_url
+                if c_idx == 13:
+                    map_url = item.place_url or (
+                        f"https://map.kakao.com/link/map/{quote(item.name.replace(',', ' '))},{item.lat},{item.lng}"
+                        if (item.lat and item.lng) else ""
+                    )
+                    if map_url:
+                        cell.hyperlink = map_url
                     cell.font = link_font
                     cell.alignment = Alignment(horizontal="center")
 

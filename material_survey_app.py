@@ -12,6 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
@@ -96,7 +97,7 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
                 "허가용도": item.permit_purpose,
                 "허가량": item.permit_volume,
                 "비고": item.extra_note,
-                "카카오맵": item.place_url or None,
+                "카카오맵": item.place_url or (f"https://map.kakao.com/link/map/{quote(item.name.replace(',', ' '))},{item.lat},{item.lng}" if (item.lat and item.lng) else None),
             }
         )
     return pd.DataFrame(rows)
