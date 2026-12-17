@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱 (v4)
+건설공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱 (v4)
 - 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 전국 레미콘 공장 DB 실시간 연동
 """
 
@@ -40,7 +40,7 @@ from material_source_survey import (
 
 
 st.set_page_config(
-    page_title="토목공사 재료원 기초조사 자동화",
+    page_title="건설공사 재료원 기초조사 자동화",
     page_icon="🏗️",
     layout="wide",
 )
@@ -58,7 +58,7 @@ def get_secret(key: str, default: str = "") -> str:
 team_password = get_secret("TEAM_PASSWORD", "")
 if team_password:
     if not st.session_state.get("team_authenticated"):
-        st.title("🏗️ 토목공사 재료원 기초조사 (사내 전용)")
+        st.title("🏗️ 건설공사 재료원 기초조사 (사내 전용)")
         pwd = st.text_input("팀 접속 비밀번호를 입력하세요", type="password")
         if st.button("접속하기", type="primary"):
             if pwd == team_password:
@@ -396,7 +396,7 @@ with st.sidebar:
             help="카카오디벨로퍼스 앱의 REST API 키를 입력하세요.",
         )
 
-    site_name = st.text_input("공사 현장명", value="토목공사 현장")
+    site_name = st.text_input("공사 현장명", value="건설공사 현장")
     site_address = st.text_input(
         "현장 주소 (도로명 또는 지번)",
         value="충청남도 천안시 동남구 목천읍 삼성리 100",
@@ -443,8 +443,6 @@ with st.sidebar:
     bundled_agris_path = find_bundled_db_file("agris_db")
     if bundled_agris_path is not None:
         st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
-    if use_krmc_remicon:
-        st.success("한국레미콘공업협동조합 연합회 내장 DB 자동 연결됨")
     bundled_remicon_path = find_bundled_db_file("remicon_db")
     if bundled_remicon_path is not None:
         st.success(f"전국등록공장 레미콘 내장 DB 자동 연결됨 ({bundled_remicon_path.name})")
@@ -471,7 +469,7 @@ with st.sidebar:
     run_clicked = st.button("재료원 기초조사 실행", type="primary", use_container_width=True)
 
 
-st.title("🏗️ 토목공사 재료원 기초조사 자동화")
+st.title("🏗️ 건설공사 재료원 기초조사 자동화")
 st.caption("레미콘연합회 공식 DB + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 자동 산출합니다.")
 
 if run_clicked:
@@ -485,7 +483,7 @@ if run_clicked:
         try:
             st.session_state["survey_result"] = run_survey_pipeline(
                 api_key=api_key.strip(),
-                site_name=site_name.strip() or "토목공사 현장",
+                site_name=site_name.strip() or "건설공사 현장",
                 site_address=site_address.strip(),
                 radius_km=float(radius_km),
                 selected_categories=selected_categories,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트 (v4)
+건설공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트 (v4)
 - 레미콘: 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 전국 조합원사 공장 DB 실시간 연동
 - 아스콘·골재·석산골재: 카카오 로컬 격자 검색(화이트리스트 제조공장 필터) + 공공데이터 CSV 연동
 - 전 품목: 카카오모빌리티 자동차 길찾기 API로 실제 도로 운반거리(km)·소요시간(분) 산출
@@ -33,7 +33,7 @@ import requests
 DEFAULT_CONFIG = {
     "kakao_api_key": os.getenv("KAKAO_REST_API_KEY", ""),
     "site_address": "충청남도 천안시 동남구 목천읍 삼성리 100",
-    "site_name": "토목공사 현장",
+    "site_name": "건설공사 현장",
     "radius_km": 30.0,
     "quarry_csv": None,
     "factory_csv": None,
@@ -1442,7 +1442,7 @@ def export_excel(
     thin = Side(style="thin", color="BFBFBF")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    ws_sum["A1"] = f"토목공사 재료원 기초조사 결과 ({site_name})"
+    ws_sum["A1"] = f"건설공사 재료원 기초조사 결과 ({site_name})"
     ws_sum["A1"].font = title_font
     meta_rows = [
         ("현장 주소", site_address),
@@ -1717,7 +1717,7 @@ def run_survey(args: argparse.Namespace) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="토목공사 재료원 기초조사 자동화")
+    parser = argparse.ArgumentParser(description="건설공사 재료원 기초조사 자동화")
     parser.add_argument("--api-key", default=DEFAULT_CONFIG["kakao_api_key"])
     parser.add_argument("--site-address", default=DEFAULT_CONFIG["site_address"])
     parser.add_argument("--site-name", default=DEFAULT_CONFIG["site_name"])
