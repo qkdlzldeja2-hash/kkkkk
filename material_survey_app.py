@@ -30,6 +30,7 @@ from material_source_survey import (
     is_noise_place,
     load_factory_csv,
     load_quarry_csv,
+    load_agris_file,
     load_tocycle_file,
 )
 
@@ -99,11 +100,11 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
 
 
 
-def find_bundled_tocycle_file() -> Path | None:
-    """GitHub 저장소(앱과 같은 폴더)에 올려둔 토싸이클 전국 DB 파일을 자동 탐색합니다."""
+def find_bundled_db_file(stem: str) -> Path | None:
+    """GitHub 저장소(앱과 같은 폴더)에 올려둔 내장 DB 파일(.xlsx/.csv/.xls)을 자동 탐색합니다."""
     app_dir = Path(__file__).resolve().parent
-    for fname in ("tocycle_db.xlsx", "tocycle_db.csv", "tocycle_db.xls"):
-        candidate = app_dir / fname
+    for ext in (".xlsx", ".csv", ".xls"):
+        candidate = app_dir / f"{stem}{ext}"
         if candidate.exists():
             return candidate
     return None
@@ -127,6 +128,8 @@ def run_survey_pipeline(
     use_krmc_remicon: bool,
     krmc_only_for_remicon: bool,
     public_csv_only: bool,
+    agris_file,
+    bundled_agris_path: Path | None,
     tocycle_file,
     bundled_tocycle_path: Path | None,
     quarry_file,
@@ -197,9 +200,25 @@ def run_survey_pipeline(
 
         st.write("3/5 토싸이클(TOCYCLE)·공공데이터 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
+        agris_count = 0
         tocycle_count = 0
-        tocycle_excluded = 0
         try:
+            active_agris_path = None
+            if agris_file is not None:
+                active_agris_path = save_uploaded_to_temp(agris_file)
+                temp_paths.append(active_agris_path)
+            elif bundled_agris_path is not None and bundled_agris_path.exists():
+                active_agris_path = bundled_agris_path
+
+            if active_agris_path is not None:
+                ag_items, ag_excl = load_agris_file(
+                    active_agris_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                )
+                ag_items = [x for x in ag_items if x.category in selected_categories]
+                agris_count = len(ag_items)
+                filtered_out_count += ag_excl
+                st.write(f"→ 골재정보시스템(AGRIS) 현장·공장 {agris_count}개소 반영 (사무실 {ag_excl}건 제외)")
+                all_sources.extend(ag_items)
             active_tocycle_path = None
             if tocycle_file is not None:
                 active_tocycle_path = save_uploaded_to_temp(tocycle_file)
@@ -286,6 +305,7 @@ def run_survey_pipeline(
         "sources": merged,
         "filtered_out_count": filtered_out_count,
         "krmc_count": krmc_count,
+        "agris_count": agris_count,
         "tocycle_count": tocycle_count,
         "krmc_succeeded": krmc_succeeded,
         "krmc_warning": krmc_warning,
@@ -357,15 +377,23 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("토싸이클(TOCYCLE) · 공공데이터 연동")
-    bundled_tocycle_path = find_bundled_tocycle_file()
+    st.subheader("골재정보시스템(AGRIS) · 토싸이클 연동")
+    bundled_agris_path = find_bundled_db_file("agris_db")
+    if bundled_agris_path is not None:
+        st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
+    bundled_tocycle_path = find_bundled_db_file("tocycle_db")
     if bundled_tocycle_path is not None:
         st.success(f"토싸이클 내장 DB 자동 연결됨 ({bundled_tocycle_path.name})")
 
-    tocycle_file = st.file_uploader(
-        "토싸이클 전국 업체 목록 (.xlsx / .csv)",
+    agris_file = st.file_uploader(
+        "골재정보시스템(agris.go.kr) 업체 목록 (.xlsx / .csv)",
         type=["xlsx", "xls", "csv"],
-        help="토싸이클(tocycle.com)에서 받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 골재·순환골재·석산·사토장·토취장을 반영합니다.",
+        help="골재정보시스템에서 내려받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 석산골재·골재 공장을 반영합니다.",
+    )
+    tocycle_file = st.file_uploader(
+        "토싸이클(tocycle.com) 업체 목록 (.xlsx / .csv)",
+        type=["xlsx", "xls", "csv"],
+        help="토싸이클에서 받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 사토장·토취장·순환골재·골재를 반영합니다.",
     )
     quarry_file = st.file_uploader(
         "전국토석채취허가업체표준데이터 (.csv)",
@@ -375,7 +403,7 @@ with st.sidebar:
         "전국등록공장현황 (.csv)",
         type=["csv"],
     )
-    has_any_db = any([tocycle_file, bundled_tocycle_path, quarry_file, factory_file])
+    has_any_db = any([agris_file, bundled_agris_path, tocycle_file, bundled_tocycle_path, quarry_file, factory_file])
     public_csv_only = st.checkbox(
         "토싸이클·공공데이터 DB만 단독 조회 (카카오맵 제외)",
         value=False,
@@ -408,6 +436,8 @@ if run_clicked:
                 use_krmc_remicon=use_krmc_remicon,
                 krmc_only_for_remicon=krmc_only_for_remicon,
                 public_csv_only=public_csv_only,
+                agris_file=agris_file,
+                bundled_agris_path=bundled_agris_path,
                 tocycle_file=tocycle_file,
                 bundled_tocycle_path=bundled_tocycle_path,
                 quarry_file=quarry_file,
@@ -425,6 +455,8 @@ if result:
     status_notes = []
     if result.get("krmc_succeeded"):
         status_notes.append(f"레미콘연합회 공식 공장 {result.get('krmc_count', 0)}개소 연동")
+    if result.get("agris_count", 0) > 0:
+        status_notes.append(f"골재정보시스템(AGRIS) {result.get('agris_count', 0)}개소 반영")
     if result.get("tocycle_count", 0) > 0:
         status_notes.append(f"토싸이클(TOCYCLE) {result.get('tocycle_count', 0)}개소 반영")
     if result.get("filter_mode") == "strict" and not result.get("public_csv_only"):

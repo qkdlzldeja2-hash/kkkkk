@@ -150,7 +150,7 @@ EXCLUDE_CATEGORY_PATTERNS = [
 ]
 
 OFFICE_ADDRESS_REGEX = re.compile(
-    r"(\d+\s*층|\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|테헤란로|여의대로|세종대로|종로)"
+    r"(\d+\s*층|\d+\s*호|\d+\s*동\s*\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|씨티텔|시티텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|아파트|테헤란로|여의대로|세종대로|종로)"
 )
 
 INDUSTRIAL_OR_RURAL_ADDR_REGEX = re.compile(
@@ -700,6 +700,25 @@ class KakaoAPIClient:
 # 5. 공공데이터 CSV 로더
 # =============================================================================
 def get_neighbor_sidos(sido: str) -> List[str]:
+    sido_aliases = {
+        "서울": ["서울", "서울특별시"],
+        "인천": ["인천", "인천광역시"],
+        "경기": ["경기", "경기도"],
+        "강원": ["강원", "강원도", "강원특별자치도"],
+        "충북": ["충북", "충청북도"],
+        "충남": ["충남", "충청남도"],
+        "대전": ["대전", "대전광역시"],
+        "세종": ["세종", "세종특별자치시"],
+        "전북": ["전북", "전라북도", "전북특별자치도"],
+        "전남": ["전남", "전라남도"],
+        "광주": ["광주", "광주광역시"],
+        "경북": ["경북", "경상북도"],
+        "대구": ["대구", "대구광역시"],
+        "경남": ["경남", "경상남도"],
+        "부산": ["부산", "부산광역시"],
+        "울산": ["울산", "울산광역시"],
+        "제주": ["제주", "제주특별자치도"],
+    }
     sido_map = {
         "서울": ["서울", "경기", "인천"],
         "인천": ["인천", "경기", "서울"],
@@ -719,10 +738,19 @@ def get_neighbor_sidos(sido: str) -> List[str]:
         "울산": ["울산", "부산", "경남", "경북"],
         "제주": ["제주"],
     }
-    for key, neighbors in sido_map.items():
-        if key in sido:
-            return neighbors
-    return []
+    matched_key = None
+    for key, aliases in sido_aliases.items():
+        if any(alias in sido for alias in aliases):
+            matched_key = key
+            break
+    if not matched_key:
+        return []
+    expanded: List[str] = []
+    for nb in sido_map[matched_key]:
+        for alias in sido_aliases.get(nb, [nb]):
+            if alias not in expanded:
+                expanded.append(alias)
+    return expanded
 
 
 def load_quarry_csv(
@@ -880,17 +908,75 @@ def _classify_tocycle_category(type_text: str, name_text: str, extra_text: str =
         return "아스콘"
     if any(k in combined for k in ("레미콘", "레디믹스트")):
         return "레미콘"
-    if any(k in combined for k in ("골재", "쇄석", "석재", "모래", "자갈")):
+    if any(k in combined for k in ("골재", "쇄석", "선별파쇄", "선별세척", "파쇄업", "석재", "모래", "자갈")):
         return "골재"
     return None
 
 
+def _promote_header_row(df: pd.DataFrame) -> pd.DataFrame:
+    """정부/공공기관 엑셀 상단에 제목 줄이 있는 경우 실제 헤더 행을 자동 탐지해 승격합니다."""
+    if df is None or df.empty:
+        return df
+    header_hints = ("사업체명", "업체명", "상호", "사업장명", "소재지", "주소", "등록업종", "구분", "업종")
+    cols_text = " ".join(str(c) for c in df.columns)
+    if any(h in cols_text for h in header_hints):
+        return df
+    max_scan = min(10, len(df))
+    for idx in range(max_scan):
+        row_vals = [str(v).strip() for v in df.iloc[idx].tolist()]
+        row_text = " ".join(row_vals)
+        if sum(1 for h in header_hints if h in row_text) >= 2:
+            new_df = df.iloc[idx + 1 :].copy()
+            new_df.columns = [v if v and v.lower() != "nan" else f"col_{i}" for i, v in enumerate(row_vals)]
+            return new_df.reset_index(drop=True)
+    return df
+
+
 def read_table_file(path: str | Path) -> pd.DataFrame:
-    """CSV 또는 Excel(.xlsx/.xls) 파일을 자동으로 판별해 DataFrame으로 읽습니다."""
+    """
+    CSV, Excel(.xlsx/.xls), 구형 BIFF(.xls를 .xlsx로 이름 변경한 경우 포함),
+    정부 사이트의 HTML 표 형식(.xls/.xlsx 위장 파일)을 모두 자동 판별해 읽습니다.
+    """
     p = Path(path)
+    head = p.read_bytes()[:4096]
+    head_lower = head.lower()
+
+    # 1) HTML 표로 저장된 .xls/.xlsx (국내 공공기관 사이트에서 흔함)
+    if any(tag in head_lower for tag in (b"<html", b"<table", b"<!doctype", b"<tr", b"<meta")):
+        for enc in ("utf-8", "cp949", "euc-kr"):
+            try:
+                tables = pd.read_html(p, encoding=enc)
+                if tables:
+                    best = max(tables, key=lambda t: len(t))
+                    return _promote_header_row(best)
+            except Exception:
+                continue
+
+    # 2) 실제 ZIP 기반 최신 Excel (.xlsx)
+    if head.startswith(b"PK\x03\x04"):
+        for engine in ("openpyxl", "calamine"):
+            try:
+                return _promote_header_row(pd.read_excel(p, engine=engine))
+            except Exception:
+                continue
+
+    # 3) 구형 OLE2 바이너리 Excel (.xls — 확장자를 .xlsx로 바꾼 경우 포함)
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        for engine in ("xlrd", "calamine"):
+            try:
+                return _promote_header_row(pd.read_excel(p, engine=engine))
+            except Exception:
+                continue
+
+    # 4) 확장자 기반 일반 시도 후 실패 시 CSV로 폴백
     if p.suffix.lower() in (".xlsx", ".xls"):
-        return pd.read_excel(p)
-    return read_korean_csv(p)
+        for engine in ("openpyxl", "xlrd", "calamine"):
+            try:
+                return _promote_header_row(pd.read_excel(p, engine=engine))
+            except Exception:
+                continue
+
+    return _promote_header_row(read_korean_csv(p))
 
 
 def load_tocycle_file(
@@ -901,6 +987,7 @@ def load_tocycle_file(
     site_sido: str,
     radius_km: float,
     filter_mode: str = "strict",
+    source_label: str = "토싸이클(TOCYCLE)",
 ) -> Tuple[List[MaterialSource], int]:
     """
     토싸이클(토석정보공유시스템)에서 내려받은 전국 업체 목록(Excel/CSV)을 읽어
@@ -909,8 +996,8 @@ def load_tocycle_file(
     반환값: (MaterialSource 리스트, 제외된 사무실/비생산 건수)
     """
     df = read_table_file(file_path)
-    col_type = pick_column(df, ["구분", "업종", "분류", "업체구분", "시설구분", "유형"])
-    col_name = pick_column(df, ["업체명", "상호", "사업장명", "회사명", "업소명", "현장명"])
+    col_type = pick_column(df, ["등록업종", "구분", "업종", "분류", "업체구분", "시설구분", "유형"])
+    col_name = pick_column(df, ["사업체명", "업체명", "상호", "사업장명", "회사명", "업소명", "현장명"])
     col_addr = pick_column(df, ["주소", "소재지", "도로명주소", "지번주소", "사업장주소", "현장주소"])
     col_phone = pick_column(df, ["전화번호", "연락처", "대표전화", "휴대폰"])
     col_ceo = pick_column(df, ["대표자", "성명", "대표자명"])
@@ -978,7 +1065,7 @@ def load_tocycle_file(
                 lat=geo["lat"],
                 lng=geo["lng"],
                 phone=phone,
-                source_type="토싸이클(TOCYCLE)",
+                source_type=source_label,
                 place_url=kakao_link,
                 straight_km=round(dist, 2),
                 extra_note=" / ".join(notes),
@@ -987,6 +1074,30 @@ def load_tocycle_file(
 
     api.save_cache()
     return sources, excluded_offices
+
+
+
+
+def load_agris_file(
+    file_path: str | Path,
+    api: KakaoAPIClient,
+    site_lat: float,
+    site_lng: float,
+    site_sido: str,
+    radius_km: float,
+    filter_mode: str = "strict",
+) -> Tuple[List[MaterialSource], int]:
+    """골재정보시스템(agris.go.kr)에서 내려받은 골재채취업체 현황(Excel/CSV)을 읽어 사무실을 제외하고 반영합니다."""
+    return load_tocycle_file(
+        file_path=file_path,
+        api=api,
+        site_lat=site_lat,
+        site_lng=site_lng,
+        site_sido=site_sido,
+        radius_km=radius_km,
+        filter_mode=filter_mode,
+        source_label="골재정보시스템(AGRIS)",
+    )
 
 
 # =============================================================================
