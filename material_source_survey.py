@@ -932,52 +932,170 @@ def _promote_header_row(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _parse_spreadsheetml_xml(raw_bytes: bytes) -> Optional[pd.DataFrame]:
+    """한국 공공기관(.xls)에서 자주 쓰이는 Excel 2003 XML(SpreadsheetML) 형식을 파싱합니다."""
+    import xml.etree.ElementTree as ET
+
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "utf-16"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        return None
+    # XML 선언부 인코딩 불일치 방지
+    text = re.sub(r'encoding=["\x27][^"\x27]+["\x27]', 'encoding="utf-8"', text, count=1)
+    try:
+        root = ET.fromstring(text.encode("utf-8"))
+    except Exception:
+        return None
+
+    rows: List[List[str]] = []
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1].lower()
+        if tag == "row":
+            row_vals: List[str] = []
+            for cell in elem:
+                if cell.tag.split("}")[-1].lower() != "cell":
+                    continue
+                # ss:Index 속성(빈 셀 건너뛰기) 지원
+                for k, v in cell.attrib.items():
+                    if k.split("}")[-1].lower() == "index":
+                        try:
+                            target_idx = int(v) - 1
+                            while len(row_vals) < target_idx:
+                                row_vals.append("")
+                        except ValueError:
+                            pass
+                val = "".join(cell.itertext()).strip()
+                row_vals.append(val)
+            if any(row_vals):
+                rows.append(row_vals)
+
+    if len(rows) < 2:
+        return None
+    max_len = max(len(r) for r in rows)
+    padded = [r + [""] * (max_len - len(r)) for r in rows]
+    df = pd.DataFrame(padded[1:], columns=padded[0])
+    return _promote_header_row(df)
+
+
+def _parse_html_table_bs4(raw_bytes: bytes) -> Optional[pd.DataFrame]:
+    """깨진 HTML 형식 .xls 파일을 BeautifulSoup으로 직접 파싱합니다."""
+    try:
+        from bs4 import BeautifulSoup
+    except ImportError:
+        return None
+
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp949", "euc-kr", "utf-16"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw_bytes.decode("cp949", errors="ignore")
+
+    soup = BeautifulSoup(text, "html.parser")
+    tables = soup.find_all("table")
+    best_rows: List[List[str]] = []
+    for tbl in tables:
+        cur_rows: List[List[str]] = []
+        for tr in tbl.find_all("tr"):
+            cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+            if any(cells):
+                cur_rows.append(cells)
+        if len(cur_rows) > len(best_rows):
+            best_rows = cur_rows
+
+    if len(best_rows) < 2:
+        return None
+    max_len = max(len(r) for r in best_rows)
+    padded = [r + [""] * (max_len - len(r)) for r in best_rows]
+    df = pd.DataFrame(padded[1:], columns=padded[0])
+    return _promote_header_row(df)
+
+
 def read_table_file(path: str | Path) -> pd.DataFrame:
     """
-    CSV, Excel(.xlsx/.xls), 구형 BIFF(.xls를 .xlsx로 이름 변경한 경우 포함),
-    정부 사이트의 HTML 표 형식(.xls/.xlsx 위장 파일)을 모두 자동 판별해 읽습니다.
+    CSV, Excel(.xlsx/.xls), 구형 BIFF(.xls), Excel 2003 XML(SpreadsheetML),
+    HTML 표 위장 .xls, UTF-16 TSV 등 국내 공공기관 파일 형식을 모두 자동 판별해 읽습니다.
     """
     p = Path(path)
-    head = p.read_bytes()[:4096]
+    raw = p.read_bytes()
+    head = raw[:8192]
     head_lower = head.lower()
+    errors: List[str] = []
 
-    # 1) HTML 표로 저장된 .xls/.xlsx (국내 공공기관 사이트에서 흔함)
-    if any(tag in head_lower for tag in (b"<html", b"<table", b"<!doctype", b"<tr", b"<meta")):
+    # 1) Excel 2003 XML (SpreadsheetML: <Workbook>, <Worksheet>, <Row>)
+    if b"<workbook" in head_lower or b"schemas-microsoft-com:office:spreadsheet" in head_lower:
+        df_xml = _parse_spreadsheetml_xml(raw)
+        if df_xml is not None and not df_xml.empty:
+            return df_xml
+
+    # 2) HTML 표로 저장된 .xls/.xlsx (국내 공공기관 사이트에서 가장 흔함)
+    if any(tag in head_lower for tag in (b"<html", b"<table", b"<!doctype", b"<tr", b"<meta", b"<td")):
         for enc in ("utf-8", "cp949", "euc-kr"):
             try:
                 tables = pd.read_html(p, encoding=enc)
                 if tables:
                     best = max(tables, key=lambda t: len(t))
                     return _promote_header_row(best)
-            except Exception:
-                continue
+            except Exception as e:
+                errors.append(f"read_html({enc}): {e}")
+        df_bs = _parse_html_table_bs4(raw)
+        if df_bs is not None and not df_bs.empty:
+            return df_bs
 
-    # 2) 실제 ZIP 기반 최신 Excel (.xlsx)
+    # 3) 실제 ZIP 기반 최신 Excel (.xlsx)
     if head.startswith(b"PK\x03\x04"):
         for engine in ("openpyxl", "calamine"):
             try:
                 return _promote_header_row(pd.read_excel(p, engine=engine))
-            except Exception:
-                continue
+            except Exception as e:
+                errors.append(f"{engine}: {e}")
 
-    # 3) 구형 OLE2 바이너리 Excel (.xls — 확장자를 .xlsx로 바꾼 경우 포함)
+    # 4) 구형 OLE2 바이너리 Excel (.xls)
     if head.startswith(b"\xd0\xcf\x11\xe0"):
         for engine in ("xlrd", "calamine"):
             try:
                 return _promote_header_row(pd.read_excel(p, engine=engine))
-            except Exception:
-                continue
+            except Exception as e:
+                errors.append(f"{engine}: {e}")
 
-    # 4) 확장자 기반 일반 시도 후 실패 시 CSV로 폴백
+    # 5) 확장자 기반 일반 Excel 시도
     if p.suffix.lower() in (".xlsx", ".xls"):
         for engine in ("openpyxl", "xlrd", "calamine"):
             try:
                 return _promote_header_row(pd.read_excel(p, engine=engine))
+            except Exception as e:
+                errors.append(f"{engine}: {e}")
+
+    # 6) UTF-16 탭 구분 텍스트 (.xls로 저장된 경우) 또는 일반 CSV 시도
+    for enc in ("utf-8-sig", "cp949", "euc-kr", "utf-8", "utf-16", "utf-16le", "utf-16be"):
+        for sep in (",", "\t"):
+            try:
+                df_txt = pd.read_csv(p, encoding=enc, sep=sep, low_memory=False)
+                if df_txt is not None and df_txt.shape[1] >= 2:
+                    return _promote_header_row(df_txt)
             except Exception:
                 continue
 
-    return _promote_header_row(read_korean_csv(p))
+    # 7) 최후 수단: HTML 파서 한 번 더 시도 (파일 앞부분에 공백/주석이 8KB 이상인 경우)
+    df_bs_last = _parse_html_table_bs4(raw)
+    if df_bs_last is not None and not df_bs_last.empty:
+        return df_bs_last
 
+    sig = head[:16].hex()
+    detail = " | ".join(errors[:2]) if errors else f"sig={sig}"
+    raise ValueError(
+        f"업로드한 엑셀 파일({p.name}) 형식을 자동으로 읽지 못했습니다. "
+        f"컴퓨터의 엑셀(Excel)에서 이 파일을 연 뒤 [파일 → 다른 이름으로 저장 → Excel 통합 문서(*.xlsx)]로 "
+        f"다시 저장해서 올려주세요. (참고: {detail})"
+    )
 
 def load_tocycle_file(
     file_path: str | Path,
