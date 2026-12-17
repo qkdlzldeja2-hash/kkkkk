@@ -61,8 +61,8 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "max_warn_min": 90.0,
     },
     "골재": {
-        "keywords": ["골재공장", "쇄석장", "순환골재", "골재"],
-        "factory_terms": ["골재", "쇄석", "순환골재"],
+        "keywords": ["골재공장", "쇄석장", "골재"],
+        "factory_terms": ["골재", "쇄석"],
         "color": "#5CB85C",
         "folium_color": "green",
         "max_good_km": 35.0,
@@ -75,6 +75,38 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "folium_color": "orange",
         "max_good_km": 40.0,
         "max_warn_km": 60.0,
+    },
+    "순환골재": {
+        "keywords": ["순환골재", "순환골재공장", "재생골재"],
+        "factory_terms": ["순환골재", "재생골재"],
+        "color": "#8E44AD",
+        "folium_color": "purple",
+        "max_good_km": 35.0,
+        "max_warn_km": 55.0,
+    },
+    "건설폐기물": {
+        "keywords": ["건설폐기물 중간처리", "건설폐기물처리장", "건설폐기물"],
+        "factory_terms": ["건설폐기물", "폐기물중간처리", "폐기물처리"],
+        "color": "#795548",
+        "folium_color": "darkred",
+        "max_good_km": 35.0,
+        "max_warn_km": 55.0,
+    },
+    "사토장": {
+        "keywords": ["사토장", "토사반입장", "사토처리장", "성토장"],
+        "factory_terms": ["사토장", "토사반입"],
+        "color": "#16A085",
+        "folium_color": "cadetblue",
+        "max_good_km": 25.0,
+        "max_warn_km": 45.0,
+    },
+    "토취장": {
+        "keywords": ["토취장", "토사채취장", "마사토", "성토재"],
+        "factory_terms": ["토취장", "토사채취", "마사토"],
+        "color": "#D35400",
+        "folium_color": "lightred",
+        "max_good_km": 25.0,
+        "max_warn_km": 45.0,
     },
 }
 
@@ -100,11 +132,14 @@ EXCLUDE_NON_PLANT_KEYWORDS = [
 EXPLICIT_PLANT_NAME_KEYWORDS = [
     "공장", "플랜트", "채석장", "쇄석장", "석산", "크라샤", "크러셔",
     "배치플랜트", "B/P", "사업장", "생산기지", "야적장",
+    "순환골재", "재생골재", "중간처리", "폐기물처리", "처리장",
+    "사토장", "토취장", "토사장", "반입장", "성토장", "매립장", "선별장", "마사토",
 ]
 
 MANUFACTURING_CATEGORY_KEYWORDS = [
     "제조", "시멘트", "콘크리트", "레미콘", "아스팔트", "아스콘",
     "골재", "석재", "광업", "채석", "산업,생산", "공장", "비금속",
+    "폐기물", "재활용", "환경", "자원", "토사",
 ]
 
 EXCLUDE_CATEGORY_PATTERNS = [

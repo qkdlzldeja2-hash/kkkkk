@@ -308,7 +308,7 @@ with st.sidebar:
 
     st.divider()
     filter_label = st.radio(
-        "아스콘·골재·석산 제조공장 필터 강도",
+        "제조공장·처리장·사토/토취장 필터 강도",
         options=list(FILTER_MODE_LABELS.keys()),
         index=0,
     )
@@ -384,12 +384,18 @@ if result:
     if status_notes:
         st.caption("✅ " + " · ".join(status_notes))
 
-    metric_cols = st.columns(len(result["selected_categories"]) + 1)
-    metric_cols[0].metric("총 생산공장·채취장", f"{len(sources)}개소")
-    for idx, cat in enumerate(result["selected_categories"], start=1):
+    metric_items = [("총 생산공장·처리장", f"{len(sources)}개소", None)]
+    for cat in result["selected_categories"]:
         cnt = sum(1 for s in sources if s.category == cat)
         good_cnt = sum(1 for s in sources if s.category == cat and s.feasibility.startswith("적정"))
-        metric_cols[idx].metric(cat, f"{cnt}개소", f"적정 {good_cnt}")
+        metric_items.append((cat, f"{cnt}개소", f"적정 {good_cnt}"))
+
+    cols_per_row = 5
+    for start_i in range(0, len(metric_items), cols_per_row):
+        row_items = metric_items[start_i:start_i + cols_per_row]
+        row_cols = st.columns(len(row_items))
+        for col, (label, val, delta) in zip(row_cols, row_items):
+            col.metric(label, val, delta)
 
     dl_col1, dl_col2 = st.columns(2)
     with dl_col1:
