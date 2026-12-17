@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트
-- 실제 생산공장·채취장 필터링(본사·사무실·영업소·빌딩 층/호수·운송/도매 제외) 지원
+토목공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트 (v3)
+- 화이트리스트 기반 '실제 제조공장·채취장' 엄격 필터링 지원
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import requests
 
 
 # =============================================================================
-# 1. 기본 설정
+# 1. 기본 설정 및 키워드
 # =============================================================================
 DEFAULT_CONFIG = {
     "kakao_api_key": os.getenv("KAKAO_REST_API_KEY", ""),
@@ -37,13 +37,13 @@ DEFAULT_CONFIG = {
     "output_dir": "./survey_output",
     "cache_file": "./geocode_cache.json",
     "max_directions_per_category": 40,
-    "strict_plant_only": True,
+    "filter_mode": "strict",  # "strict" | "normal" | "off"
 }
 
-# 자재별 검색 키워드 및 지도 표시 색상
+# 생산공장·채취장 위주의 정밀 검색 키워드
 MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
     "아스콘": {
-        "keywords": ["아스콘공장", "아스콘", "아스팔트콘크리트"],
+        "keywords": ["아스콘공장", "아스콘 플랜트", "아스콘", "아스팔트콘크리트"],
         "factory_terms": ["아스콘", "아스팔트 콘크리트", "아스팔트콘크리트"],
         "color": "#D9534F",
         "folium_color": "red",
@@ -51,7 +51,7 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "max_warn_km": 50.0,
     },
     "레미콘": {
-        "keywords": ["레미콘공장", "레미콘"],
+        "keywords": ["레미콘공장", "레미콘 제1공장", "레미콘"],
         "factory_terms": ["레미콘", "레디믹스트"],
         "color": "#0275D8",
         "folium_color": "blue",
@@ -59,7 +59,7 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "max_warn_min": 90.0,
     },
     "골재": {
-        "keywords": ["골재공장", "쇄석장", "골재"],
+        "keywords": ["골재공장", "쇄석장", "순환골재", "골재"],
         "factory_terms": ["골재", "쇄석", "순환골재"],
         "color": "#5CB85C",
         "folium_color": "green",
@@ -67,7 +67,7 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "max_warn_km": 55.0,
     },
     "석산골재": {
-        "keywords": ["석산", "채석장", "쇄골재"],
+        "keywords": ["석산", "채석장", "쇄석장", "쇄골재"],
         "factory_terms": ["석산", "채석", "쇄골재"],
         "color": "#F0AD4E",
         "folium_color": "orange",
@@ -76,38 +76,56 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# 일반 비관련 업종 필터링 키워드
+# 일반 비관련 업종
 EXCLUDE_GENERAL_KEYWORDS = [
     "공인중개사", "부동산", "식당", "카페", "편의점", "주유소",
     "아파트", "빌라", "모텔", "호텔", "주차장", "버스정류장",
     "조합", "협회", "연합회", "병원", "의원", "약국", "학교", "교회",
 ]
 
-# 실제 생산공장이 아닌 사무실·영업소·운송·유통·시공사 제외 키워드
-EXCLUDE_OFFICE_NAME_KEYWORDS = [
-    "본사", "사무실", "사무소", "영업소", "영업부", "지사", "지점", "출장소",
-    "연구소", "기술연구소", "홍보관", "전시장", "대리점", "특판",
+# 무조건 제외할 사무실·본사·영업소 키워드
+HARD_OFFICE_KEYWORDS = [
+    "본사", "사무실", "사무소", "영업소", "영업부", "지사", "지점",
+    "출장소", "연구소", "기술연구소", "홍보관", "전시장", "대리점", "특판",
+    "본점", "사옥", "센터", "팀", "본부",
+]
+
+# 비생산(운송·유통·시공·용역) 키워드
+EXCLUDE_NON_PLANT_KEYWORDS = [
     "물류", "운송", "운수", "통운", "화물", "배차", "펌프카", "중기", "크레인",
     "임대", "렌탈", "유통", "상사", "무역", "도매", "판매", "건재", "철물",
-    "자재백화점", "건축자재", "종합건설", "엔지니어링", "설계", "감리", "컨설팅",
-    "인력", "용역", "철거", "스크랩", "고물상", "행정사", "세무", "법무",
+    "자재백화점", "건축자재", "종합건설", "건설", "토건", "엔지니어링", "설계",
+    "감리", "컨설팅", "인력", "용역", "철거", "스크랩", "고물상", "행정사",
 ]
 
-# 업체명에 이 단어가 명시되어 있으면 실제 생산설비로 우선 인정
-POSITIVE_PLANT_KEYWORDS = [
-    "공장", "플랜트", "채석장", "쇄석장", "석산", "크라샤", "배치플랜트", "B/P", "사업장",
+# 실제 생산설비를 명시하는 키워드 (업체명 기준)
+EXPLICIT_PLANT_NAME_KEYWORDS = [
+    "공장", "플랜트", "채석장", "쇄석장", "석산", "크라샤", "크러셔",
+    "배치플랜트", "B/P", "사업장", "생산기지", "야적장",
 ]
 
-# 카카오맵 카테고리 중 비생산(사무실·도소매·운송·건설사) 분류
+# 실제 제조·채취 카카오맵 카테고리 키워드
+MANUFACTURING_CATEGORY_KEYWORDS = [
+    "제조", "시멘트", "콘크리트", "레미콘", "아스팔트", "아스콘",
+    "골재", "석재", "광업", "채석", "산업,생산", "공장", "비금속",
+]
+
+# 비생산 카카오맵 카테고리 키워드
 EXCLUDE_CATEGORY_PATTERNS = [
     "부동산", "음식점", "카페", "숙박", "주차장", "교통,수송", "물류", "운송",
     "기업빌딩", "오피스", "도소매", "철물", "건재", "건축자재", "인테리어",
     "협회,단체", "전문대행", "컨설팅", "설계", "엔지니어링", "중장비",
+    "건설회사", "종합건설", "건축,토목", "서비스,산업",
 ]
 
-# 실제 레미콘·아스콘·석산 공장이 입주할 수 없는 빌딩·층·호수 주소 패턴
+# 빌딩·층·호수·상업지구 오피스 주소 패턴
 OFFICE_ADDRESS_REGEX = re.compile(
-    r"(\d+\s*층|\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가)"
+    r"(\d+\s*층|\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|테헤란로|여의대로|세종대로|종로)"
+)
+
+# 실제 공장·채취장 입지 주소 패턴 (읍·면·리·산번지·산업단지·공단)
+INDUSTRIAL_OR_RURAL_ADDR_REGEX = re.compile(
+    r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|공단|공업|기계단지|물류단지)"
 )
 
 
@@ -188,49 +206,65 @@ def is_noise_place(
     category_name: str = "",
     address: str = "",
     strict_plant_only: bool = True,
+    filter_mode: Optional[str] = None,
 ) -> bool:
     """
-    실제 생산공장·채취장이 아닌 일반 업종, 본사·사무실·영업소,
-    빌딩 층/호수 입주 업체, 운송·도소매 업체를 판별해 제외합니다.
+    filter_mode:
+      - "off": 명백한 비관련 업종(식당·부동산 등)만 제외
+      - "normal": 본사·사무실·영업소·빌딩 층/호수·운송/도소매 제외 (블랙리스트)
+      - "strict": 화이트리스트 적용 — 이름에 '공장/플랜트/석산/채석장/쇄석장'이 있거나,
+                  읍·면·산·산업단지 입지의 제조/광업 업체만 실제 생산공장으로 인정
     """
+    mode = filter_mode or ("strict" if strict_plant_only else "off")
     name_str = str(name or "").strip()
     cat_str = str(category_name or "").strip()
     addr_str = str(address or "").strip()
     combined = f"{name_str} {cat_str}"
 
-    # 1) 명백한 비관련 업종 제외
+    # 1) 일반 비관련 업종은 모든 모드에서 제외
     if any(bad in combined for bad in EXCLUDE_GENERAL_KEYWORDS):
         return True
 
-    if not strict_plant_only:
+    if mode == "off":
         return False
 
-    # 2) 사무실·본사·영업소·운송·유통 키워드 제외
-    #    단, 이름에 "공장/플랜트/채석장/석산"이 함께 들어가고 사무실 키워드가 없으면 통과
-    has_explicit_plant = any(pk in name_str for pk in POSITIVE_PLANT_KEYWORDS)
-    has_office_word = any(ok in name_str for ok in EXCLUDE_OFFICE_NAME_KEYWORDS)
-
-    # "OO레미콘 본사", "OO공장 사무실"처럼 사무실 단어가 직접 붙으면 무조건 제외
-    if any(w in name_str for w in ("본사", "사무실", "사무소", "영업소", "영업부", "지사", "출장소", "연구소")):
+    # 2) 명백한 본사·사무실·영업소·사옥 키워드는 무조건 제외
+    if any(w in name_str for w in HARD_OFFICE_KEYWORDS):
         return True
 
-    if has_office_word and not has_explicit_plant:
-        return True
-
-    # 3) 빌딩·층·호수·오피스텔·지식산업센터 주소 제외 (실제 생산플랜트 불가 입지)
+    # 3) 빌딩·층·호수·오피스텔·상가·도심 오피스 거리 주소는 무조건 제외
     if addr_str and OFFICE_ADDRESS_REGEX.search(addr_str):
         return True
 
-    # 4) 카카오맵 카테고리가 비생산 업종인 경우 제외
-    if cat_str and any(c in cat_str for c in EXCLUDE_CATEGORY_PATTERNS):
-        if not has_explicit_plant:
-            return True
+    has_explicit_plant = any(pk in name_str for pk in EXPLICIT_PLANT_NAME_KEYWORDS)
+    has_non_plant_name = any(nk in name_str for nk in EXCLUDE_NON_PLANT_KEYWORDS)
+    has_excluded_cat = bool(cat_str and any(c in cat_str for c in EXCLUDE_CATEGORY_PATTERNS))
 
-    return False
+    # 4) 운송·유통·건설사 등 비생산 키워드나 카테고리 제외 (단, '공장/채석장' 명시 시 예외)
+    if (has_non_plant_name or has_excluded_cat) and not has_explicit_plant:
+        return True
+
+    if mode == "normal":
+        return False
+
+    # 5) [매우 엄격 모드: strict] 화이트리스트 검증
+    #    - 조건 A: 업체명에 공장/플랜트/석산/채석장/쇄석장 등 생산시설이 명시됨
+    if has_explicit_plant:
+        return False
+
+    #    - 조건 B: 읍·면·리·산번지·산업단지/공단 입지 + 제조·광업·골재 카테고리 확인됨
+    is_industrial_or_rural = bool(addr_str and INDUSTRIAL_OR_RURAL_ADDR_REGEX.search(addr_str))
+    is_mfg_category = bool(cat_str and any(mc in cat_str for mc in MANUFACTURING_CATEGORY_KEYWORDS))
+
+    if is_industrial_or_rural and is_mfg_category:
+        return False
+
+    # 위 두 조건에 모두 해당하지 않으면 시내 일반 사무실·미확인 업체로 보고 제외
+    return True
 
 
 # =============================================================================
-# 3. 카카오 로컬 & 모빌리티 API 클라이언트 (지오코딩 캐시 포함)
+# 3. 카카오 로컬 & 모빌리티 API 클라이언트
 # =============================================================================
 class KakaoAPIClient:
     LOCAL_ADDRESS_URL = "https://dapi.kakao.com/v2/local/search/address.json"
@@ -649,7 +683,7 @@ def export_excel(
         ("현장 주소", site_address),
         ("현장 좌표 (위도, 경도)", f"{site_lat:.6f}, {site_lng:.6f}"),
         ("조사 반경", f"{radius_km:.1f} km"),
-        ("총 수집 업체 수 (제조공장·채취장)", len(sources)),
+        ("총 수집 제조공장·채취장 수", len(sources)),
     ]
     for idx, (k, v) in enumerate(meta_rows, start=3):
         ws_sum.cell(row=idx, column=1, value=k).fill = sub_fill
@@ -860,7 +894,7 @@ def run_survey(args: argparse.Namespace) -> None:
                 name = doc.get("place_name", "").strip()
                 cat_name = doc.get("category_name", "")
                 addr = doc.get("road_address_name") or doc.get("address_name") or ""
-                if is_noise_place(name, cat_name, addr, strict_plant_only=args.strict_plant_only):
+                if is_noise_place(name, cat_name, addr, filter_mode=args.filter_mode):
                     filtered_out += 1
                     continue
                 lat, lng = float(doc["y"]), float(doc["x"])
@@ -913,7 +947,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default=DEFAULT_CONFIG["output_dir"])
     parser.add_argument("--cache-file", default=DEFAULT_CONFIG["cache_file"])
     parser.add_argument("--max-directions", type=int, default=DEFAULT_CONFIG["max_directions_per_category"])
-    parser.add_argument("--include-offices", action="store_false", dest="strict_plant_only", default=True)
+    parser.add_argument("--filter-mode", choices=["strict", "normal", "off"], default="strict")
     return parser.parse_args()
 
 

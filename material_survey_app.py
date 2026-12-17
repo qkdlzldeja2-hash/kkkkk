@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱
-- 실제 제조공장·채취장만 필터링(본사·사무실·영업소·빌딩 층/호수 제외) 옵션 기본 활성화
+토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱 (v3)
+- 화이트리스트 기반 '매우 엄격 (제조공장·채취장만)' 필터 기본 적용
 """
 
 from __future__ import annotations
@@ -62,6 +62,13 @@ if team_password:
         st.stop()
 
 
+FILTER_MODE_LABELS = {
+    "매우 엄격 (실제 제조공장·채취장만)": "strict",
+    "보통 (명백한 사무실·영업소만 제외)": "normal",
+    "필터 끄기 (전체 표시)": "off",
+}
+
+
 def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.DataFrame:
     items = sorted(
         [s for s in sources if s.category == category],
@@ -102,7 +109,8 @@ def run_survey_pipeline(
     radius_km: float,
     selected_categories: List[str],
     max_directions: int,
-    strict_plant_only: bool,
+    filter_mode: str,
+    public_csv_only: bool,
     quarry_file,
     factory_file,
 ) -> Dict:
@@ -121,35 +129,36 @@ def run_survey_pipeline(
         all_sources: List[MaterialSource] = []
         filtered_out_count = 0
 
-        st.write(f"2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
-        for cat in selected_categories:
-            cfg = MATERIAL_CATEGORIES[cat]
-            for kw in cfg["keywords"]:
-                docs = api.search_keyword_grid(site_lat, site_lng, radius_km, kw)
-                for doc in docs:
-                    name = doc.get("place_name", "").strip()
-                    cat_name = doc.get("category_name", "")
-                    addr = doc.get("road_address_name") or doc.get("address_name") or ""
-                    if is_noise_place(name, cat_name, addr, strict_plant_only=strict_plant_only):
-                        filtered_out_count += 1
-                        continue
-                    lat, lng = float(doc["y"]), float(doc["x"])
-                    all_sources.append(
-                        MaterialSource(
-                            category=cat,
-                            name=name,
-                            address=addr,
-                            lat=lat,
-                            lng=lng,
-                            phone=doc.get("phone", ""),
-                            source_type="카카오맵",
-                            place_url=doc.get("place_url", ""),
-                            straight_km=round(haversine_km(site_lat, site_lng, lat, lng), 2),
+        if not public_csv_only:
+            st.write(f"2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
+            for cat in selected_categories:
+                cfg = MATERIAL_CATEGORIES[cat]
+                for kw in cfg["keywords"]:
+                    docs = api.search_keyword_grid(site_lat, site_lng, radius_km, kw)
+                    for doc in docs:
+                        name = doc.get("place_name", "").strip()
+                        cat_name = doc.get("category_name", "")
+                        addr = doc.get("road_address_name") or doc.get("address_name") or ""
+                        if is_noise_place(name, cat_name, addr, filter_mode=filter_mode):
+                            filtered_out_count += 1
+                            continue
+                        lat, lng = float(doc["y"]), float(doc["x"])
+                        all_sources.append(
+                            MaterialSource(
+                                category=cat,
+                                name=name,
+                                address=addr,
+                                lat=lat,
+                                lng=lng,
+                                phone=doc.get("phone", ""),
+                                source_type="카카오맵(제조공장)",
+                                place_url=doc.get("place_url", ""),
+                                straight_km=round(haversine_km(site_lat, site_lng, lat, lng), 2),
+                            )
                         )
-                    )
-
-        if strict_plant_only:
-            st.write(f"→ 사무실·본사·영업소·비생산 업체 {filtered_out_count}건 자동 제외됨")
+            st.write(f"→ 시내 사무실·본사·비생산 업체 {filtered_out_count}건 자동 제외됨")
+        else:
+            st.write("2/5 공공데이터 인허가 공장·석산 CSV 전용 모드로 검색합니다...")
 
         st.write("3/5 공공데이터 CSV 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
@@ -222,7 +231,8 @@ def run_survey_pipeline(
         "selected_categories": selected_categories,
         "sources": merged,
         "filtered_out_count": filtered_out_count,
-        "strict_plant_only": strict_plant_only,
+        "filter_mode": filter_mode,
+        "public_csv_only": public_csv_only,
         "excel_bytes": excel_bytes,
         "excel_filename": excel_filename,
         "map_html": map_html,
@@ -257,11 +267,15 @@ with st.sidebar:
         options=list(MATERIAL_CATEGORIES.keys()),
         default=list(MATERIAL_CATEGORIES.keys()),
     )
-    strict_plant_only = st.checkbox(
-        "생산공장·채취장만 표시 (사무실·영업소 제외)",
-        value=True,
-        help="본사, 영업소, 빌딩 층/호수, 운송·도소매 업체를 자동으로 걸러냅니다.",
+
+    filter_label = st.radio(
+        "제조공장 필터 강도",
+        options=list(FILTER_MODE_LABELS.keys()),
+        index=0,
+        help="'매우 엄격'은 이름에 공장·플랜트·석산·채석장이 있거나 읍·면·산업단지 소재 제조/광업 업체만 남기고 도심 사무실을 제거합니다.",
     )
+    filter_mode = FILTER_MODE_LABELS[filter_label]
+
     max_directions = st.number_input(
         "자재별 길찾기 최대 조회 수",
         min_value=5,
@@ -271,7 +285,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("공공데이터 CSV 업로드 (선택)")
+    st.subheader("공공데이터 CSV 업로드 (100% 실제 인허가 공장)")
     quarry_file = st.file_uploader(
         "전국토석채취허가업체표준데이터 (.csv)",
         type=["csv"],
@@ -279,6 +293,12 @@ with st.sidebar:
     factory_file = st.file_uploader(
         "전국등록공장현황 (.csv)",
         type=["csv"],
+    )
+    public_csv_only = st.checkbox(
+        "업로드한 공공데이터 공장·석산만 조회 (카카오맵 검색 제외)",
+        value=False,
+        disabled=(quarry_file is None and factory_file is None),
+        help="공공데이터 CSV를 올린 경우 체크하면 인허가 등록 공장·채취장만 100% 정확하게 표시합니다.",
     )
 
     run_clicked = st.button("재료원 기초조사 실행", type="primary", use_container_width=True)
@@ -303,7 +323,8 @@ if run_clicked:
                 radius_km=float(radius_km),
                 selected_categories=selected_categories,
                 max_directions=int(max_directions),
-                strict_plant_only=strict_plant_only,
+                filter_mode=filter_mode,
+                public_csv_only=public_csv_only,
                 quarry_file=quarry_file,
                 factory_file=factory_file,
             )
@@ -316,10 +337,12 @@ result = st.session_state.get("survey_result")
 if result:
     sources: List[MaterialSource] = result["sources"]
 
-    if result.get("strict_plant_only"):
+    if result.get("public_csv_only"):
+        st.caption("✅ 공공데이터 인허가 공장·석산 전용 모드로 조회되었습니다.")
+    elif result.get("filter_mode") == "strict":
         st.caption(
-            f"✅ 생산공장·채취장 필터 적용 중 "
-            f"(본사·사무실·빌딩 입주·비생산 업체 {result.get('filtered_out_count', 0)}건 제외)"
+            f"✅ 매우 엄격한 제조공장·채취장 필터 적용 중 "
+            f"(도심 사무실·본사·비생산 업체 {result.get('filtered_out_count', 0)}건 제외)"
         )
 
     metric_cols = st.columns(len(result["selected_categories"]) + 1)
