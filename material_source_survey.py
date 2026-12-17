@@ -861,6 +861,134 @@ def load_factory_csv(
     return sources
 
 
+
+
+def _classify_tocycle_category(type_text: str, name_text: str, extra_text: str = "") -> Optional[str]:
+    """토싸이클 구분·업체명·품목 문자열을 8개 재료원 카테고리로 자동 매핑합니다."""
+    combined = f"{type_text} {name_text} {extra_text}"
+    if any(k in combined for k in ("토취장", "토취", "토사채취", "마사토")):
+        return "토취장"
+    if any(k in combined for k in ("사토장", "사토처리", "토사반입", "성토장")):
+        return "사토장"
+    if any(k in combined for k in ("순환골재", "재생골재")):
+        return "순환골재"
+    if any(k in combined for k in ("건설폐기물", "폐기물중간처리", "폐기물처리")):
+        return "건설폐기물"
+    if any(k in combined for k in ("석산", "채석", "쇄골재", "산림골재")):
+        return "석산골재"
+    if any(k in combined for k in ("아스콘", "아스팔트")):
+        return "아스콘"
+    if any(k in combined for k in ("레미콘", "레디믹스트")):
+        return "레미콘"
+    if any(k in combined for k in ("골재", "쇄석", "석재", "모래", "자갈")):
+        return "골재"
+    return None
+
+
+def read_table_file(path: str | Path) -> pd.DataFrame:
+    """CSV 또는 Excel(.xlsx/.xls) 파일을 자동으로 판별해 DataFrame으로 읽습니다."""
+    p = Path(path)
+    if p.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(p)
+    return read_korean_csv(p)
+
+
+def load_tocycle_file(
+    file_path: str | Path,
+    api: KakaoAPIClient,
+    site_lat: float,
+    site_lng: float,
+    site_sido: str,
+    radius_km: float,
+    filter_mode: str = "strict",
+) -> Tuple[List[MaterialSource], int]:
+    """
+    토싸이클(토석정보공유시스템)에서 내려받은 전국 업체 목록(Excel/CSV)을 읽어
+    실무 사무실(빌딩·층·호수·상가·본사·영업소·운송/건설사)을 자동 제외한 뒤
+    반경 내 골재·순환골재·석산골재·사토장·토취장·건설폐기물 업체만 반환합니다.
+    반환값: (MaterialSource 리스트, 제외된 사무실/비생산 건수)
+    """
+    df = read_table_file(file_path)
+    col_type = pick_column(df, ["구분", "업종", "분류", "업체구분", "시설구분", "유형"])
+    col_name = pick_column(df, ["업체명", "상호", "사업장명", "회사명", "업소명", "현장명"])
+    col_addr = pick_column(df, ["주소", "소재지", "도로명주소", "지번주소", "사업장주소", "현장주소"])
+    col_phone = pick_column(df, ["전화번호", "연락처", "대표전화", "휴대폰"])
+    col_ceo = pick_column(df, ["대표자", "성명", "대표자명"])
+    col_note = pick_column(df, ["용도", "품목", "생산품", "비고", "세부종류"])
+
+    if not col_name or not col_addr:
+        return [], 0
+
+    neighbors = get_neighbor_sidos(site_sido)
+    if neighbors:
+        pattern = "|".join(neighbors)
+        df = df[df[col_addr].astype(str).str.contains(pattern, na=False)]
+
+    sources: List[MaterialSource] = []
+    excluded_offices = 0
+    seen_local = set()
+
+    for _, row in df.iterrows():
+        name = str(row.get(col_name) or "").strip()
+        raw_addr = str(row.get(col_addr) or "").strip()
+        if not name or not raw_addr or name.lower() == "nan" or raw_addr.lower() == "nan":
+            continue
+
+        dedup_key = (normalize_name(name), raw_addr)
+        if dedup_key in seen_local:
+            continue
+        seen_local.add(dedup_key)
+
+        raw_type = str(row.get(col_type) or "").strip() if col_type else ""
+        raw_note = str(row.get(col_note) or "").strip() if col_note else ""
+        cat = _classify_tocycle_category(raw_type, name, raw_note)
+        if not cat:
+            continue
+
+        # 지오코딩 전에 실무 사무실·빌딩 층/호수·상가·운수/토건 업체 먼저 제외
+        if is_noise_place(name, raw_type, raw_addr, filter_mode=filter_mode):
+            excluded_offices += 1
+            continue
+
+        geo_query = re.sub(r"외\s*\d+필.*$|등\s*\d+필.*$", "", raw_addr).strip()
+        geo = api.geocode(geo_query)
+        if not geo:
+            continue
+
+        dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
+        if dist > radius_km:
+            continue
+
+        phone = str(row.get(col_phone) or "").strip() if col_phone and pd.notna(row.get(col_phone)) else ""
+        ceo = str(row.get(col_ceo) or "").strip() if col_ceo and pd.notna(row.get(col_ceo)) else ""
+        notes = []
+        if raw_type and raw_type.lower() != "nan":
+            notes.append(f"구분: {raw_type}")
+        if ceo and ceo.lower() != "nan":
+            notes.append(f"대표: {ceo}")
+        if raw_note and raw_note.lower() != "nan":
+            notes.append(raw_note[:40])
+
+        kakao_link = f"https://map.kakao.com/link/map/{name},{geo['lat']},{geo['lng']}"
+        sources.append(
+            MaterialSource(
+                category=cat,
+                name=name,
+                address=raw_addr,
+                lat=geo["lat"],
+                lng=geo["lng"],
+                phone=phone,
+                source_type="토싸이클(TOCYCLE)",
+                place_url=kakao_link,
+                straight_km=round(dist, 2),
+                extra_note=" / ".join(notes),
+            )
+        )
+
+    api.save_cache()
+    return sources, excluded_offices
+
+
 # =============================================================================
 # 6. 중복 병합 및 적합성 판정
 # =============================================================================

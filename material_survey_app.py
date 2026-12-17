@@ -30,6 +30,7 @@ from material_source_survey import (
     is_noise_place,
     load_factory_csv,
     load_quarry_csv,
+    load_tocycle_file,
 )
 
 
@@ -97,6 +98,17 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
     return pd.DataFrame(rows)
 
 
+
+def find_bundled_tocycle_file() -> Path | None:
+    """GitHub 저장소(앱과 같은 폴더)에 올려둔 토싸이클 전국 DB 파일을 자동 탐색합니다."""
+    app_dir = Path(__file__).resolve().parent
+    for fname in ("tocycle_db.xlsx", "tocycle_db.csv", "tocycle_db.xls"):
+        candidate = app_dir / fname
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def save_uploaded_to_temp(uploaded_file) -> Path:
     suffix = Path(uploaded_file.name).suffix or ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -115,6 +127,8 @@ def run_survey_pipeline(
     use_krmc_remicon: bool,
     krmc_only_for_remicon: bool,
     public_csv_only: bool,
+    tocycle_file,
+    bundled_tocycle_path: Path | None,
     quarry_file,
     factory_file,
 ) -> Dict:
@@ -181,9 +195,28 @@ def run_survey_pipeline(
                         )
             st.write(f"→ 시내 사무실·본사·비생산 업체 {filtered_out_count}건 자동 제외됨")
 
-        st.write("3/5 공공데이터 CSV 연동 및 중복 병합 중...")
+        st.write("3/5 토싸이클(TOCYCLE)·공공데이터 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
+        tocycle_count = 0
+        tocycle_excluded = 0
         try:
+            active_tocycle_path = None
+            if tocycle_file is not None:
+                active_tocycle_path = save_uploaded_to_temp(tocycle_file)
+                temp_paths.append(active_tocycle_path)
+            elif bundled_tocycle_path is not None and bundled_tocycle_path.exists():
+                active_tocycle_path = bundled_tocycle_path
+
+            if active_tocycle_path is not None:
+                tc_items, tc_excl = load_tocycle_file(
+                    active_tocycle_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                )
+                tc_items = [x for x in tc_items if x.category in selected_categories]
+                tocycle_count = len(tc_items)
+                tocycle_excluded = tc_excl
+                filtered_out_count += tc_excl
+                st.write(f"→ 토싸이클(TOCYCLE) 현장·공장 {tocycle_count}개소 반영 (사무실 {tc_excl}건 제외)")
+                all_sources.extend(tc_items)
             if quarry_file is not None and "석산골재" in selected_categories:
                 q_path = save_uploaded_to_temp(quarry_file)
                 temp_paths.append(q_path)
@@ -253,6 +286,7 @@ def run_survey_pipeline(
         "sources": merged,
         "filtered_out_count": filtered_out_count,
         "krmc_count": krmc_count,
+        "tocycle_count": tocycle_count,
         "krmc_succeeded": krmc_succeeded,
         "krmc_warning": krmc_warning,
         "filter_mode": filter_mode,
@@ -323,7 +357,16 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("공공데이터 CSV 업로드 (선택)")
+    st.subheader("토싸이클(TOCYCLE) · 공공데이터 연동")
+    bundled_tocycle_path = find_bundled_tocycle_file()
+    if bundled_tocycle_path is not None:
+        st.success(f"토싸이클 내장 DB 자동 연결됨 ({bundled_tocycle_path.name})")
+
+    tocycle_file = st.file_uploader(
+        "토싸이클 전국 업체 목록 (.xlsx / .csv)",
+        type=["xlsx", "xls", "csv"],
+        help="토싸이클(tocycle.com)에서 받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 골재·순환골재·석산·사토장·토취장을 반영합니다.",
+    )
     quarry_file = st.file_uploader(
         "전국토석채취허가업체표준데이터 (.csv)",
         type=["csv"],
@@ -332,10 +375,11 @@ with st.sidebar:
         "전국등록공장현황 (.csv)",
         type=["csv"],
     )
+    has_any_db = any([tocycle_file, bundled_tocycle_path, quarry_file, factory_file])
     public_csv_only = st.checkbox(
-        "업로드한 공공데이터 CSV만 단독 조회",
+        "토싸이클·공공데이터 DB만 단독 조회 (카카오맵 제외)",
         value=False,
-        disabled=(quarry_file is None and factory_file is None),
+        disabled=not has_any_db,
     )
 
     run_clicked = st.button("재료원 기초조사 실행", type="primary", use_container_width=True)
@@ -364,6 +408,8 @@ if run_clicked:
                 use_krmc_remicon=use_krmc_remicon,
                 krmc_only_for_remicon=krmc_only_for_remicon,
                 public_csv_only=public_csv_only,
+                tocycle_file=tocycle_file,
+                bundled_tocycle_path=bundled_tocycle_path,
                 quarry_file=quarry_file,
                 factory_file=factory_file,
             )
@@ -378,7 +424,9 @@ if result:
 
     status_notes = []
     if result.get("krmc_succeeded"):
-        status_notes.append(f"레미콘연합회 공식 공장 {result.get('krmc_count', 0)}개소 연동 완료")
+        status_notes.append(f"레미콘연합회 공식 공장 {result.get('krmc_count', 0)}개소 연동")
+    if result.get("tocycle_count", 0) > 0:
+        status_notes.append(f"토싸이클(TOCYCLE) {result.get('tocycle_count', 0)}개소 반영")
     if result.get("filter_mode") == "strict" and not result.get("public_csv_only"):
         status_notes.append(f"사무실·비생산 업체 {result.get('filtered_out_count', 0)}건 제외")
     if status_notes:
