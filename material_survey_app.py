@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱 (v3)
-- 화이트리스트 기반 '매우 엄격 (제조공장·채취장만)' 필터 기본 적용
+토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱 (v4)
+- 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 전국 레미콘 공장 DB 실시간 연동
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from material_source_survey import (
     evaluate_feasibility,
     export_excel,
     export_radius_map,
+    fetch_krmc_remicon_sources,
     haversine_km,
     is_noise_place,
     load_factory_csv,
@@ -89,6 +90,7 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
                 "데이터 출처": item.source_type,
                 "허가용도": item.permit_purpose,
                 "허가량": item.permit_volume,
+                "비고": item.extra_note,
                 "카카오맵": item.place_url or None,
             }
         )
@@ -110,6 +112,8 @@ def run_survey_pipeline(
     selected_categories: List[str],
     max_directions: int,
     filter_mode: str,
+    use_krmc_remicon: bool,
+    krmc_only_for_remicon: bool,
     public_csv_only: bool,
     quarry_file,
     factory_file,
@@ -128,10 +132,29 @@ def run_survey_pipeline(
 
         all_sources: List[MaterialSource] = []
         filtered_out_count = 0
+        krmc_count = 0
+        krmc_warning = None
 
+        # 레미콘연합회(e-remicon.or.kr) 공식 DB 조회
+        krmc_succeeded = False
+        if use_krmc_remicon and "레미콘" in selected_categories and not public_csv_only:
+            st.write("2/5 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 레미콘 공장 조회 중...")
+            krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, radius_km)
+            if krmc_err:
+                krmc_warning = krmc_err
+                st.warning(f"레미콘연합회 서버 연결에 실패해 카카오맵 제조공장 검색으로 자동 대체합니다. ({krmc_err})")
+            else:
+                krmc_succeeded = True
+                krmc_count = len(krmc_items)
+                all_sources.extend(krmc_items)
+                st.write(f"→ 레미콘연합회 공식 생산공장 {krmc_count}개소 확보!")
+
+        # 카카오 로컬 API 검색 (레미콘연합회 전용 모드 시 레미콘은 건너뜀)
         if not public_csv_only:
-            st.write(f"2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
+            st.write(f"2-2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
             for cat in selected_categories:
+                if cat == "레미콘" and krmc_succeeded and krmc_only_for_remicon:
+                    continue
                 cfg = MATERIAL_CATEGORIES[cat]
                 for kw in cfg["keywords"]:
                     docs = api.search_keyword_grid(site_lat, site_lng, radius_km, kw)
@@ -157,8 +180,6 @@ def run_survey_pipeline(
                             )
                         )
             st.write(f"→ 시내 사무실·본사·비생산 업체 {filtered_out_count}건 자동 제외됨")
-        else:
-            st.write("2/5 공공데이터 인허가 공장·석산 CSV 전용 모드로 검색합니다...")
 
         st.write("3/5 공공데이터 CSV 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
@@ -231,6 +252,9 @@ def run_survey_pipeline(
         "selected_categories": selected_categories,
         "sources": merged,
         "filtered_out_count": filtered_out_count,
+        "krmc_count": krmc_count,
+        "krmc_succeeded": krmc_succeeded,
+        "krmc_warning": krmc_warning,
         "filter_mode": filter_mode,
         "public_csv_only": public_csv_only,
         "excel_bytes": excel_bytes,
@@ -268,11 +292,25 @@ with st.sidebar:
         default=list(MATERIAL_CATEGORIES.keys()),
     )
 
+    st.divider()
+    st.subheader("레미콘 연합회 공식 DB 연동")
+    use_krmc_remicon = st.checkbox(
+        "레미콘연합회(e-remicon) 전국 공장 데이터 사용",
+        value=True,
+        help="한국레미콘공업협동조합연합회 공식 사이트에서 실제 레미콘 제조공장만 가져옵니다.",
+    )
+    krmc_only_for_remicon = st.checkbox(
+        "레미콘은 연합회 공식 공장만 표시 (카카오맵 제외)",
+        value=True,
+        disabled=not use_krmc_remicon,
+        help="체크하면 레미콘 탭에 사무실이 섞이지 않고 연합회 공식 공장만 깔끔하게 표시됩니다.",
+    )
+
+    st.divider()
     filter_label = st.radio(
-        "제조공장 필터 강도",
+        "아스콘·골재·석산 제조공장 필터 강도",
         options=list(FILTER_MODE_LABELS.keys()),
         index=0,
-        help="'매우 엄격'은 이름에 공장·플랜트·석산·채석장이 있거나 읍·면·산업단지 소재 제조/광업 업체만 남기고 도심 사무실을 제거합니다.",
     )
     filter_mode = FILTER_MODE_LABELS[filter_label]
 
@@ -285,7 +323,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("공공데이터 CSV 업로드 (100% 실제 인허가 공장)")
+    st.subheader("공공데이터 CSV 업로드 (선택)")
     quarry_file = st.file_uploader(
         "전국토석채취허가업체표준데이터 (.csv)",
         type=["csv"],
@@ -295,17 +333,16 @@ with st.sidebar:
         type=["csv"],
     )
     public_csv_only = st.checkbox(
-        "업로드한 공공데이터 공장·석산만 조회 (카카오맵 검색 제외)",
+        "업로드한 공공데이터 CSV만 단독 조회",
         value=False,
         disabled=(quarry_file is None and factory_file is None),
-        help="공공데이터 CSV를 올린 경우 체크하면 인허가 등록 공장·채취장만 100% 정확하게 표시합니다.",
     )
 
     run_clicked = st.button("재료원 기초조사 실행", type="primary", use_container_width=True)
 
 
 st.title("🏗️ 토목공사 재료원 기초조사 자동화")
-st.caption("현장 주소와 반경을 입력하면 실제 생산공장·채취장(아스콘·레미콘·골재·석산)의 실주행거리와 소요시간을 자동 산출합니다.")
+st.caption("레미콘연합회 공식 DB + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 자동 산출합니다.")
 
 if run_clicked:
     if not api_key.strip():
@@ -324,6 +361,8 @@ if run_clicked:
                 selected_categories=selected_categories,
                 max_directions=int(max_directions),
                 filter_mode=filter_mode,
+                use_krmc_remicon=use_krmc_remicon,
+                krmc_only_for_remicon=krmc_only_for_remicon,
                 public_csv_only=public_csv_only,
                 quarry_file=quarry_file,
                 factory_file=factory_file,
@@ -337,13 +376,13 @@ result = st.session_state.get("survey_result")
 if result:
     sources: List[MaterialSource] = result["sources"]
 
-    if result.get("public_csv_only"):
-        st.caption("✅ 공공데이터 인허가 공장·석산 전용 모드로 조회되었습니다.")
-    elif result.get("filter_mode") == "strict":
-        st.caption(
-            f"✅ 매우 엄격한 제조공장·채취장 필터 적용 중 "
-            f"(도심 사무실·본사·비생산 업체 {result.get('filtered_out_count', 0)}건 제외)"
-        )
+    status_notes = []
+    if result.get("krmc_succeeded"):
+        status_notes.append(f"레미콘연합회 공식 공장 {result.get('krmc_count', 0)}개소 연동 완료")
+    if result.get("filter_mode") == "strict" and not result.get("public_csv_only"):
+        status_notes.append(f"사무실·비생산 업체 {result.get('filtered_out_count', 0)}건 제외")
+    if status_notes:
+        st.caption("✅ " + " · ".join(status_notes))
 
     metric_cols = st.columns(len(result["selected_categories"]) + 1)
     metric_cols[0].metric("총 생산공장·채취장", f"{len(sources)}개소")

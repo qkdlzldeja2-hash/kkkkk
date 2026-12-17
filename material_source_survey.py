@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
-토목공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트 (v3)
-- 화이트리스트 기반 '실제 제조공장·채취장' 엄격 필터링 지원
+토목공사 재료원(아스콘·레미콘·골재·석산골재) 기초조사 자동화 스크립트 (v4)
+- 레미콘: 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 전국 조합원사 공장 DB 실시간 연동
+- 아스콘·골재·석산골재: 카카오 로컬 격자 검색(화이트리스트 제조공장 필터) + 공공데이터 CSV 연동
+- 전 품목: 카카오모빌리티 자동차 길찾기 API로 실제 도로 운반거리(km)·소요시간(분) 산출
 """
 
 from __future__ import annotations
@@ -37,10 +39,10 @@ DEFAULT_CONFIG = {
     "output_dir": "./survey_output",
     "cache_file": "./geocode_cache.json",
     "max_directions_per_category": 40,
-    "filter_mode": "strict",  # "strict" | "normal" | "off"
+    "filter_mode": "strict",
+    "use_krmc_remicon": True,
 }
 
-# 생산공장·채취장 위주의 정밀 검색 키워드
 MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
     "아스콘": {
         "keywords": ["아스콘공장", "아스콘 플랜트", "아스콘", "아스팔트콘크리트"],
@@ -76,21 +78,18 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# 일반 비관련 업종
 EXCLUDE_GENERAL_KEYWORDS = [
     "공인중개사", "부동산", "식당", "카페", "편의점", "주유소",
     "아파트", "빌라", "모텔", "호텔", "주차장", "버스정류장",
     "조합", "협회", "연합회", "병원", "의원", "약국", "학교", "교회",
 ]
 
-# 무조건 제외할 사무실·본사·영업소 키워드
 HARD_OFFICE_KEYWORDS = [
     "본사", "사무실", "사무소", "영업소", "영업부", "지사", "지점",
     "출장소", "연구소", "기술연구소", "홍보관", "전시장", "대리점", "특판",
     "본점", "사옥", "센터", "팀", "본부",
 ]
 
-# 비생산(운송·유통·시공·용역) 키워드
 EXCLUDE_NON_PLANT_KEYWORDS = [
     "물류", "운송", "운수", "통운", "화물", "배차", "펌프카", "중기", "크레인",
     "임대", "렌탈", "유통", "상사", "무역", "도매", "판매", "건재", "철물",
@@ -98,19 +97,16 @@ EXCLUDE_NON_PLANT_KEYWORDS = [
     "감리", "컨설팅", "인력", "용역", "철거", "스크랩", "고물상", "행정사",
 ]
 
-# 실제 생산설비를 명시하는 키워드 (업체명 기준)
 EXPLICIT_PLANT_NAME_KEYWORDS = [
     "공장", "플랜트", "채석장", "쇄석장", "석산", "크라샤", "크러셔",
     "배치플랜트", "B/P", "사업장", "생산기지", "야적장",
 ]
 
-# 실제 제조·채취 카카오맵 카테고리 키워드
 MANUFACTURING_CATEGORY_KEYWORDS = [
     "제조", "시멘트", "콘크리트", "레미콘", "아스팔트", "아스콘",
     "골재", "석재", "광업", "채석", "산업,생산", "공장", "비금속",
 ]
 
-# 비생산 카카오맵 카테고리 키워드
 EXCLUDE_CATEGORY_PATTERNS = [
     "부동산", "음식점", "카페", "숙박", "주차장", "교통,수송", "물류", "운송",
     "기업빌딩", "오피스", "도소매", "철물", "건재", "건축자재", "인테리어",
@@ -118,12 +114,10 @@ EXCLUDE_CATEGORY_PATTERNS = [
     "건설회사", "종합건설", "건축,토목", "서비스,산업",
 ]
 
-# 빌딩·층·호수·상업지구 오피스 주소 패턴
 OFFICE_ADDRESS_REGEX = re.compile(
     r"(\d+\s*층|\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|테헤란로|여의대로|세종대로|종로)"
 )
 
-# 실제 공장·채취장 입지 주소 패턴 (읍·면·리·산번지·산업단지·공단)
 INDUSTRIAL_OR_RURAL_ADDR_REGEX = re.compile(
     r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|공단|공업|기계단지|물류단지)"
 )
@@ -208,31 +202,18 @@ def is_noise_place(
     strict_plant_only: bool = True,
     filter_mode: Optional[str] = None,
 ) -> bool:
-    """
-    filter_mode:
-      - "off": 명백한 비관련 업종(식당·부동산 등)만 제외
-      - "normal": 본사·사무실·영업소·빌딩 층/호수·운송/도소매 제외 (블랙리스트)
-      - "strict": 화이트리스트 적용 — 이름에 '공장/플랜트/석산/채석장/쇄석장'이 있거나,
-                  읍·면·산·산업단지 입지의 제조/광업 업체만 실제 생산공장으로 인정
-    """
     mode = filter_mode or ("strict" if strict_plant_only else "off")
     name_str = str(name or "").strip()
     cat_str = str(category_name or "").strip()
     addr_str = str(address or "").strip()
     combined = f"{name_str} {cat_str}"
 
-    # 1) 일반 비관련 업종은 모든 모드에서 제외
     if any(bad in combined for bad in EXCLUDE_GENERAL_KEYWORDS):
         return True
-
     if mode == "off":
         return False
-
-    # 2) 명백한 본사·사무실·영업소·사옥 키워드는 무조건 제외
     if any(w in name_str for w in HARD_OFFICE_KEYWORDS):
         return True
-
-    # 3) 빌딩·층·호수·오피스텔·상가·도심 오피스 거리 주소는 무조건 제외
     if addr_str and OFFICE_ADDRESS_REGEX.search(addr_str):
         return True
 
@@ -240,31 +221,187 @@ def is_noise_place(
     has_non_plant_name = any(nk in name_str for nk in EXCLUDE_NON_PLANT_KEYWORDS)
     has_excluded_cat = bool(cat_str and any(c in cat_str for c in EXCLUDE_CATEGORY_PATTERNS))
 
-    # 4) 운송·유통·건설사 등 비생산 키워드나 카테고리 제외 (단, '공장/채석장' 명시 시 예외)
     if (has_non_plant_name or has_excluded_cat) and not has_explicit_plant:
         return True
-
     if mode == "normal":
         return False
-
-    # 5) [매우 엄격 모드: strict] 화이트리스트 검증
-    #    - 조건 A: 업체명에 공장/플랜트/석산/채석장/쇄석장 등 생산시설이 명시됨
     if has_explicit_plant:
         return False
 
-    #    - 조건 B: 읍·면·리·산번지·산업단지/공단 입지 + 제조·광업·골재 카테고리 확인됨
     is_industrial_or_rural = bool(addr_str and INDUSTRIAL_OR_RURAL_ADDR_REGEX.search(addr_str))
     is_mfg_category = bool(cat_str and any(mc in cat_str for mc in MANUFACTURING_CATEGORY_KEYWORDS))
-
     if is_industrial_or_rural and is_mfg_category:
         return False
 
-    # 위 두 조건에 모두 해당하지 않으면 시내 일반 사무실·미확인 업체로 보고 제외
     return True
 
 
 # =============================================================================
-# 3. 카카오 로컬 & 모빌리티 API 클라이언트
+# 3. 한국레미콘공업협동조합연합회(e-remicon.or.kr) 공식 전국 레미콘 DB 연동
+# =============================================================================
+KRMC_BASE_URL = "http://www.e-remicon.or.kr:8089"
+KRMC_MAP_PAGE = f"{KRMC_BASE_URL}/krmc/member/countryMap"
+KRMC_LIST_URL = f"{KRMC_BASE_URL}/krmc/member/cty_getRmcList"
+KRMC_MAP_URL = f"{KRMC_BASE_URL}/krmc/member/cty_getRmcMap"
+KRMC_INFO_URL = f"{KRMC_BASE_URL}/krmc/member/cty_getRmcInfo"
+
+
+def fetch_krmc_remicon_sources(
+    site_lat: float,
+    site_lng: float,
+    radius_km: float,
+    timeout: int = 15,
+) -> Tuple[List[MaterialSource], Optional[str]]:
+    """
+    한국레미콘공업협동조합연합회 전국레미콘업체현황 사이트에서
+    반경 내 공식 레미콘 조합원사(생산공장) 목록을 실시간으로 가져옵니다.
+    반환값: (MaterialSource 리스트, 오류 메시지 또는 None)
+    """
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        }
+    )
+
+    try:
+        # 1) 세션 쿠키(JSESSIONID) 확보
+        page_resp = session.get(KRMC_MAP_PAGE, timeout=timeout)
+        page_resp.raise_for_status()
+
+        ajax_headers = {
+            "Referer": KRMC_MAP_PAGE,
+            "Origin": KRMC_BASE_URL,
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # 2) 전국 조합 목록에서 '전체(LTE=)' 파라미터 조회
+        list_resp = session.post(
+            KRMC_LIST_URL,
+            data={"rmcId": 977},
+            headers=ajax_headers,
+            timeout=timeout,
+        )
+        list_resp.raise_for_status()
+        list_json = list_resp.json()
+        if str(list_json.get("rstCd")) != "200" or not list_json.get("dat"):
+            return [], "레미콘연합회 조합 목록 응답이 비정상입니다."
+
+        all_opts = [x for x in list_json["dat"] if x.get("CPN_ID") == "LTE="]
+        target = all_opts[0] if all_opts else list_json["dat"][0]
+        cpn_id = target.get("CPN_ID", "LTE=")
+        co_seq = target.get("CO_SEQ", "")
+        li_tf = target.get("LI_TF", "")
+
+        # 3) 전국 레미콘 공장 좌표 일괄 조회
+        map_resp = session.post(
+            KRMC_MAP_URL,
+            data={
+                "companyId": cpn_id,
+                "searchCondText": "",
+                "coSeq": co_seq,
+                "liTF": li_tf,
+            },
+            headers=ajax_headers,
+            timeout=timeout,
+        )
+        map_resp.raise_for_status()
+        map_json = map_resp.json()
+        if str(map_json.get("rstCd")) != "200":
+            return [], "레미콘연합회 지도 좌표 응답이 비정상입니다."
+
+        # 반경 내 후보만 1차 필터링
+        nearby_raw: List[Dict[str, Any]] = []
+        for row in map_json.get("dat", []):
+            lat = safe_float(row.get("CPN_LTTD"))
+            lng = safe_float(row.get("CPN_LGTD"))
+            if lat is None or lng is None or lat == 0 or lng == 0:
+                continue
+            dist = haversine_km(site_lat, site_lng, lat, lng)
+            if dist <= radius_km:
+                nearby_raw.append(
+                    {
+                        "name": str(row.get("CPN_NM") or "").strip(),
+                        "lat": lat,
+                        "lng": lng,
+                        "straight_km": round(dist, 2),
+                    }
+                )
+
+        if not nearby_raw:
+            return [], None
+
+        # 4) 반경 내 업체에 대해서만 주소·전화번호·팩스·대표자 상세 조회
+        sources: List[MaterialSource] = []
+        for item in sorted(nearby_raw, key=lambda x: x["straight_km"]):
+            addr = ""
+            phone = ""
+            extra_parts: List[str] = []
+
+            try:
+                info_resp = session.post(
+                    KRMC_INFO_URL,
+                    data={
+                        "companyId": cpn_id,
+                        "start": 1,
+                        "length": 10,
+                        "searchCondText": item["name"],
+                        "CoSeq": co_seq,
+                        "LiTF": li_tf,
+                    },
+                    headers=ajax_headers,
+                    timeout=10,
+                )
+                if info_resp.ok:
+                    info_json = info_resp.json()
+                    for info_row in info_json.get("dat", []):
+                        if str(info_row.get("CPN_NM") or "").strip() == item["name"]:
+                            addr = str(info_row.get("CPN_ADDR") or "").strip()
+                            phone = str(info_row.get("CPN_TEL") or "").strip()
+                            fax = str(info_row.get("CPN_FAX") or "").strip()
+                            ceo = str(info_row.get("BS_NM") or "").strip()
+                            if ceo:
+                                extra_parts.append(f"대표: {ceo}")
+                            if fax:
+                                extra_parts.append(f"FAX: {fax}")
+                            break
+                    if not addr and info_json.get("dat"):
+                        first = info_json["dat"][0]
+                        addr = str(first.get("CPN_ADDR") or "").strip()
+                        phone = str(first.get("CPN_TEL") or "").strip()
+            except requests.RequestException:
+                pass
+
+            kakao_map_link = (
+                f"https://map.kakao.com/link/map/{item['name']},{item['lat']},{item['lng']}"
+            )
+            sources.append(
+                MaterialSource(
+                    category="레미콘",
+                    name=item["name"],
+                    address=addr or f"좌표({item['lat']:.5f}, {item['lng']:.5f})",
+                    lat=item["lat"],
+                    lng=item["lng"],
+                    phone=phone,
+                    source_type="레미콘연합회(공식)",
+                    place_url=kakao_map_link,
+                    straight_km=item["straight_km"],
+                    extra_note=" / ".join(extra_parts),
+                )
+            )
+            time.sleep(0.03)
+
+        return sources, None
+
+    except requests.RequestException as exc:
+        return [], f"레미콘연합회(e-remicon.or.kr) 서버 연결 지연/차단: {exc}"
+
+
+# =============================================================================
+# 4. 카카오 로컬 & 모빌리티 API 클라이언트
 # =============================================================================
 class KakaoAPIClient:
     LOCAL_ADDRESS_URL = "https://dapi.kakao.com/v2/local/search/address.json"
@@ -430,7 +567,7 @@ class KakaoAPIClient:
 
 
 # =============================================================================
-# 4. 공공데이터 CSV 로더
+# 5. 공공데이터 CSV 로더
 # =============================================================================
 def get_neighbor_sidos(sido: str) -> List[str]:
     sido_map = {
@@ -595,7 +732,7 @@ def load_factory_csv(
 
 
 # =============================================================================
-# 5. 중복 병합 및 적합성 판정
+# 6. 중복 병합 및 적합성 판정
 # =============================================================================
 def deduplicate_sources(items: List[MaterialSource]) -> List[MaterialSource]:
     merged: List[MaterialSource] = []
@@ -606,7 +743,7 @@ def deduplicate_sources(items: List[MaterialSource]) -> List[MaterialSource]:
             if existing.category != item.category:
                 continue
             same_name = norm and norm == normalize_name(existing.name)
-            very_close = haversine_km(existing.lat, existing.lng, item.lat, item.lng) <= 0.35
+            very_close = haversine_km(existing.lat, existing.lng, item.lat, item.lng) <= 0.4
             if same_name and very_close:
                 matched = existing
                 break
@@ -626,6 +763,8 @@ def deduplicate_sources(items: List[MaterialSource]) -> List[MaterialSource]:
                 matched.permit_area_m2 = item.permit_area_m2
             if matched.permit_volume is None and item.permit_volume is not None:
                 matched.permit_volume = item.permit_volume
+            if not matched.extra_note and item.extra_note:
+                matched.extra_note = item.extra_note
     return merged
 
 
@@ -649,7 +788,7 @@ def evaluate_feasibility(item: MaterialSource) -> str:
 
 
 # =============================================================================
-# 6. 엑셀(.xlsx) 및 반경 지도(.html) 생성
+# 7. 엑셀(.xlsx) 및 반경 지도(.html) 생성
 # =============================================================================
 def export_excel(
     sources: List[MaterialSource],
@@ -730,7 +869,7 @@ def export_excel(
         "직선거리(km)", "실주행거리(km)", "소요시간(분)", "1차 판정",
         "데이터 출처", "허가용도", "허가면적(㎡)", "허가량", "카카오맵", "비고",
     ]
-    col_widths = [7, 26, 42, 16, 13, 14, 13, 18, 24, 18, 14, 14, 12, 24]
+    col_widths = [7, 26, 42, 16, 13, 14, 13, 18, 24, 18, 14, 14, 12, 26]
 
     for cat in MATERIAL_CATEGORIES.keys():
         ws = wb.create_sheet(title=cat)
@@ -843,6 +982,7 @@ def export_radius_map(
                 if item.permit_volume is not None
                 else ""
             )
+            note_txt = f"<br><b>비고:</b> {item.extra_note}" if item.extra_note else ""
             link_txt = (
                 f'<br><a href="{item.place_url}" target="_blank">카카오맵 열기</a>'
                 if item.place_url
@@ -856,7 +996,7 @@ def export_radius_map(
                 f"<b>주소:</b> {item.address}<br>"
                 f"<b>전화:</b> {item.phone or '-'}<br>"
                 f"<b>출처:</b> {item.source_type}"
-                f"{permit_txt}{link_txt}</div>"
+                f"{permit_txt}{note_txt}{link_txt}</div>"
             )
             folium.CircleMarker(
                 location=[item.lat, item.lng],
@@ -876,7 +1016,7 @@ def export_radius_map(
 
 
 # =============================================================================
-# 7. CLI 실행 파이프라인
+# 8. CLI 실행 파이프라인
 # =============================================================================
 def run_survey(args: argparse.Namespace) -> None:
     api = KakaoAPIClient(args.api_key, cache_path=args.cache_file)
@@ -886,8 +1026,18 @@ def run_survey(args: argparse.Namespace) -> None:
     site_lat, site_lng, site_sido = site_geo["lat"], site_geo["lng"], site_geo["sido"]
 
     all_sources: List[MaterialSource] = []
-    filtered_out = 0
+    krmc_ok = False
+    if args.use_krmc_remicon:
+        krmc_items, krmc_err = fetch_krmc_remicon_sources(site_lat, site_lng, args.radius_km)
+        if krmc_err:
+            print(f"[안내] {krmc_err} -> 카카오맵 검색으로 대체합니다.")
+        else:
+            krmc_ok = True
+            all_sources.extend(krmc_items)
+
     for cat, cfg in MATERIAL_CATEGORIES.items():
+        if cat == "레미콘" and krmc_ok:
+            continue
         for kw in cfg["keywords"]:
             docs = api.search_keyword_grid(site_lat, site_lng, args.radius_km, kw)
             for doc in docs:
@@ -895,7 +1045,6 @@ def run_survey(args: argparse.Namespace) -> None:
                 cat_name = doc.get("category_name", "")
                 addr = doc.get("road_address_name") or doc.get("address_name") or ""
                 if is_noise_place(name, cat_name, addr, filter_mode=args.filter_mode):
-                    filtered_out += 1
                     continue
                 lat, lng = float(doc["y"]), float(doc["x"])
                 all_sources.append(
@@ -906,7 +1055,7 @@ def run_survey(args: argparse.Namespace) -> None:
                         lat=lat,
                         lng=lng,
                         phone=doc.get("phone", ""),
-                        source_type="카카오맵",
+                        source_type="카카오맵(제조공장)",
                         place_url=doc.get("place_url", ""),
                         straight_km=round(haversine_km(site_lat, site_lng, lat, lng), 2),
                     )
@@ -933,7 +1082,7 @@ def run_survey(args: argparse.Namespace) -> None:
     map_path = out_dir / f"{safe_site}_재료원반경지도_{int(args.radius_km)}km.html"
     export_excel(merged, args.site_name, args.site_address, site_lat, site_lng, args.radius_km, excel_path)
     export_radius_map(merged, args.site_name, args.site_address, site_lat, site_lng, args.radius_km, map_path)
-    print(f"완료! (사무실·비생산 {filtered_out}건 제외, 최종 {len(merged)}개소)")
+    print(f"완료! 총 {len(merged)}개소 저장")
 
 
 def parse_args() -> argparse.Namespace:
@@ -948,6 +1097,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache-file", default=DEFAULT_CONFIG["cache_file"])
     parser.add_argument("--max-directions", type=int, default=DEFAULT_CONFIG["max_directions_per_category"])
     parser.add_argument("--filter-mode", choices=["strict", "normal", "off"], default="strict")
+    parser.add_argument("--no-krmc", action="store_false", dest="use_krmc_remicon", default=True)
     return parser.parse_args()
 
 
