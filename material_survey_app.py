@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""
+토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱
+
+실행 방법:
+- 로컬 PC: run_material_survey.bat 더블클릭
+- 무료 웹 배포: GitHub에 폴더 파일 업로드 후 Streamlit Community Cloud 연결
+  (Secrets에 KAKAO_REST_API_KEY, 선택적으로 TEAM_PASSWORD 등록 가능)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List
+
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+from material_source_survey import (
+    MATERIAL_CATEGORIES,
+    KakaoAPIClient,
+    MaterialSource,
+    deduplicate_sources,
+    evaluate_feasibility,
+    export_excel,
+    export_radius_map,
+    haversine_km,
+    is_noise_place,
+    load_factory_csv,
+    load_quarry_csv,
+)
+
+
+st.set_page_config(
+    page_title="토목공사 재료원 기초조사 자동화",
+    page_icon="🏗️",
+    layout="wide",
+)
+
+
+def get_secret(key: str, default: str = "") -> str:
+    """Streamlit Cloud Secrets 또는 환경변수에서 설정값을 안전하게 읽습니다."""
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key]).strip()
+    except Exception:
+        pass
+    return os.getenv(key, default).strip()
+
+
+# 선택적 사내 비밀번호 잠금 (Streamlit Cloud Secrets에 TEAM_PASSWORD를 넣었을 때만 작동)
+team_password = get_secret("TEAM_PASSWORD", "")
+if team_password:
+    if not st.session_state.get("team_authenticated"):
+        st.title("🏗️ 토목공사 재료원 기초조사 (사내 전용)")
+        pwd = st.text_input("팀 접속 비밀번호를 입력하세요", type="password")
+        if st.button("접속하기", type="primary"):
+            if pwd == team_password:
+                st.session_state["team_authenticated"] = True
+                st.rerun()
+            else:
+                st.error("비밀번호가 올바르지 않습니다.")
+        st.stop()
+
+
+def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.DataFrame:
+    items = sorted(
+        [s for s in sources if s.category == category],
+        key=lambda x: (x.drive_km is None, x.drive_km or 9999, x.straight_km),
+    )
+    rows = []
+    for rank, item in enumerate(items, start=1):
+        rows.append(
+            {
+                "순위": rank,
+                "업체명": item.name,
+                "1차 판정": item.feasibility,
+                "실주행거리(km)": item.drive_km,
+                "소요시간(분)": item.drive_min,
+                "직선거리(km)": item.straight_km,
+                "주소": item.address,
+                "전화번호": item.phone,
+                "데이터 출처": item.source_type,
+                "허가용도": item.permit_purpose,
+                "허가량": item.permit_volume,
+                "카카오맵": item.place_url or None,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def save_uploaded_to_temp(uploaded_file) -> Path:
+    suffix = Path(uploaded_file.name).suffix or ".csv"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(uploaded_file.getvalue())
+        return Path(tmp.name)
+
+
+def run_survey_pipeline(
+    api_key: str,
+    site_name: str,
+    site_address: str,
+    radius_km: float,
+    selected_categories: List[str],
+    max_directions: int,
+    quarry_file,
+    factory_file,
+) -> Dict:
+    cache_path = Path(tempfile.gettempdir()) / "material_survey_geocode_cache.json"
+    api = KakaoAPIClient(api_key, cache_path=cache_path)
+
+    with st.status("재료원 기초조사를 진행하고 있습니다...", expanded=True) as status:
+        st.write(f"1/5 현장 주소 좌표 변환 중: `{site_address}`")
+        site_geo = api.geocode(site_address)
+        if not site_geo:
+            raise RuntimeError(f"현장 주소를 좌표로 변환할 수 없습니다: {site_address}")
+        site_lat, site_lng = site_geo["lat"], site_geo["lng"]
+        site_sido = site_geo["sido"]
+        st.write(f"→ 확인된 위치: {site_sido} {site_geo['sigungu']} ({site_lat:.5f}, {site_lng:.5f})")
+
+        all_sources: List[MaterialSource] = []
+
+        st.write(f"2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
+        for cat in selected_categories:
+            cfg = MATERIAL_CATEGORIES[cat]
+            for kw in cfg["keywords"]:
+                docs = api.search_keyword_grid(site_lat, site_lng, radius_km, kw)
+                for doc in docs:
+                    name = doc.get("place_name", "").strip()
+                    if is_noise_place(name, doc.get("category_name", "")):
+                        continue
+                    lat, lng = float(doc["y"]), float(doc["x"])
+                    all_sources.append(
+                        MaterialSource(
+                            category=cat,
+                            name=name,
+                            address=doc.get("road_address_name") or doc.get("address_name") or "",
+                            lat=lat,
+                            lng=lng,
+                            phone=doc.get("phone", ""),
+                            source_type="카카오맵",
+                            place_url=doc.get("place_url", ""),
+                            straight_km=round(haversine_km(site_lat, site_lng, lat, lng), 2),
+                        )
+                    )
+
+        st.write("3/5 공공데이터 CSV 연동 및 중복 병합 중...")
+        temp_paths: List[Path] = []
+        try:
+            if quarry_file is not None and "석산골재" in selected_categories:
+                q_path = save_uploaded_to_temp(quarry_file)
+                temp_paths.append(q_path)
+                quarries = load_quarry_csv(q_path, api, site_lat, site_lng, site_sido, radius_km)
+                st.write(f"→ 토석채취허가업체(석산) {len(quarries)}건 반영")
+                all_sources.extend(quarries)
+
+            if factory_file is not None:
+                f_path = save_uploaded_to_temp(factory_file)
+                temp_paths.append(f_path)
+                factories = load_factory_csv(f_path, api, site_lat, site_lng, site_sido, radius_km)
+                factories = [f for f in factories if f.category in selected_categories]
+                st.write(f"→ 전국등록공장현황 {len(factories)}건 반영")
+                all_sources.extend(factories)
+        finally:
+            for p in temp_paths:
+                p.unlink(missing_ok=True)
+
+        merged = deduplicate_sources(all_sources)
+        st.write(f"→ 중복 병합 완료: 총 {len(merged)}개소")
+
+        st.write("4/5 카카오모빌리티 자동차 길찾기 API로 실주행거리·소요시간 계산 중...")
+        progress_bar = st.progress(0)
+        targets: List[MaterialSource] = []
+        for cat in selected_categories:
+            cat_items = sorted([s for s in merged if s.category == cat], key=lambda x: x.straight_km)
+            targets.extend(cat_items[:max_directions])
+
+        total_targets = max(1, len(targets))
+        for idx, item in enumerate(targets, start=1):
+            drive_km, drive_min = api.get_driving_route(
+                origin_lat=item.lat,
+                origin_lng=item.lng,
+                dest_lat=site_lat,
+                dest_lng=site_lng,
+            )
+            item.drive_km = drive_km
+            item.drive_min = drive_min
+            time.sleep(0.05)
+            progress_bar.progress(min(1.0, idx / total_targets))
+
+        for item in merged:
+            item.feasibility = evaluate_feasibility(item)
+        api.save_cache()
+
+        st.write("5/5 엑셀 조사표 및 반경 지도 생성 중...")
+        safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", site_name)
+        excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
+        map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            excel_path = Path(tmpdir) / excel_filename
+            map_path = Path(tmpdir) / map_filename
+            export_excel(merged, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
+            export_radius_map(merged, site_name, site_address, site_lat, site_lng, radius_km, map_path)
+
+            excel_bytes = excel_path.read_bytes()
+            map_html = map_path.read_text(encoding="utf-8")
+
+        status.update(label="재료원 기초조사가 완료되었습니다!", state="complete", expanded=False)
+
+    return {
+        "site_name": site_name,
+        "site_address": site_address,
+        "radius_km": radius_km,
+        "selected_categories": selected_categories,
+        "sources": merged,
+        "excel_bytes": excel_bytes,
+        "excel_filename": excel_filename,
+        "map_html": map_html,
+        "map_filename": map_filename,
+    }
+
+
+preset_api_key = get_secret("KAKAO_REST_API_KEY", "")
+
+with st.sidebar:
+    st.header("조사 조건 설정")
+
+    if preset_api_key:
+        st.success("사내 공용 카카오 API 키가 자동 연결되었습니다.")
+        api_key = preset_api_key
+    else:
+        api_key = st.text_input(
+            "카카오 REST API 키",
+            value="",
+            type="password",
+            help="카카오디벨로퍼스 앱의 REST API 키를 입력하세요.",
+        )
+
+    site_name = st.text_input("공사 현장명", value="토목공사 현장")
+    site_address = st.text_input(
+        "현장 주소 (도로명 또는 지번)",
+        value="충청남도 천안시 동남구 목천읍 삼성리 100",
+    )
+    radius_km = st.slider("조사 반경 (km)", min_value=5, max_value=50, value=30, step=5)
+    selected_categories = st.multiselect(
+        "조사 대상 재료원",
+        options=list(MATERIAL_CATEGORIES.keys()),
+        default=list(MATERIAL_CATEGORIES.keys()),
+    )
+    max_directions = st.number_input(
+        "자재별 길찾기 최대 조회 수",
+        min_value=5,
+        max_value=100,
+        value=30,
+        step=5,
+    )
+
+    st.divider()
+    st.subheader("공공데이터 CSV 업로드 (선택)")
+    quarry_file = st.file_uploader(
+        "전국토석채취허가업체표준데이터 (.csv)",
+        type=["csv"],
+    )
+    factory_file = st.file_uploader(
+        "전국등록공장현황 (.csv)",
+        type=["csv"],
+    )
+
+    run_clicked = st.button("재료원 기초조사 실행", type="primary", use_container_width=True)
+
+
+st.title("🏗️ 토목공사 재료원 기초조사 자동화")
+st.caption("현장 주소와 반경을 입력하면 아스콘·레미콘·골재·석산 후보의 실주행거리와 소요시간을 자동 산출합니다.")
+
+if run_clicked:
+    if not api_key.strip():
+        st.error("좌측 사이드바에 카카오 REST API 키를 입력해 주세요.")
+    elif not site_address.strip():
+        st.error("공사 현장 주소를 입력해 주세요.")
+    elif not selected_categories:
+        st.error("조사 대상 재료원을 1개 이상 선택해 주세요.")
+    else:
+        try:
+            st.session_state["survey_result"] = run_survey_pipeline(
+                api_key=api_key.strip(),
+                site_name=site_name.strip() or "토목공사 현장",
+                site_address=site_address.strip(),
+                radius_km=float(radius_km),
+                selected_categories=selected_categories,
+                max_directions=int(max_directions),
+                quarry_file=quarry_file,
+                factory_file=factory_file,
+            )
+        except Exception as exc:
+            st.error(f"조사 중 오류가 발생했습니다: {exc}")
+
+
+result = st.session_state.get("survey_result")
+
+if result:
+    sources: List[MaterialSource] = result["sources"]
+
+    metric_cols = st.columns(len(result["selected_categories"]) + 1)
+    metric_cols[0].metric("총 수집 업체", f"{len(sources)}개소")
+    for idx, cat in enumerate(result["selected_categories"], start=1):
+        cnt = sum(1 for s in sources if s.category == cat)
+        good_cnt = sum(1 for s in sources if s.category == cat and s.feasibility.startswith("적정"))
+        metric_cols[idx].metric(cat, f"{cnt}개소", f"적정 {good_cnt}")
+
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            label="📊 엑셀 조사표 다운로드 (.xlsx)",
+            data=result["excel_bytes"],
+            file_name=result["excel_filename"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    with dl_col2:
+        st.download_button(
+            label="🗺️ 반경 지도 다운로드 (.html)",
+            data=result["map_html"].encode("utf-8"),
+            file_name=result["map_filename"],
+            mime="text/html",
+            use_container_width=True,
+        )
+
+    st.subheader(f"반경 지도 미리보기 ({result['site_name']} · 반경 {result['radius_km']:.0f}km)")
+    components.html(result["map_html"], height=560, scrolling=False)
+
+    st.subheader("자재별 후보 업체 목록 (실주행거리 순)")
+    tabs = st.tabs(result["selected_categories"])
+    for tab, cat in zip(tabs, result["selected_categories"]):
+        with tab:
+            df = sources_to_dataframe(sources, cat)
+            if df.empty:
+                st.info(f"반경 {result['radius_km']:.0f}km 이내에서 검색된 {cat} 업체가 없습니다.")
+            else:
+                st.dataframe(
+                    df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "카카오맵": st.column_config.LinkColumn("카카오맵", display_text="지도보기"),
+                        "허가량": st.column_config.NumberColumn("허가량", format="%,.0f"),
+                    },
+                )
+else:
+    st.info("좌측 사이드바에서 현장 주소를 입력한 뒤 **재료원 기초조사 실행**을 눌러주세요.")
