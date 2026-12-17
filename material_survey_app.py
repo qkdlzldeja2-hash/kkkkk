@@ -32,6 +32,7 @@ from material_source_survey import (
     load_quarry_csv,
     load_agris_file,
     load_tocycle_file,
+    read_table_file,
 )
 
 
@@ -117,6 +118,25 @@ def save_uploaded_to_temp(uploaded_file) -> Path:
         return Path(tmp.name)
 
 
+def detect_uploaded_db_kind(file_path: Path, original_name: str = "") -> str:
+    """업로드된 엑셀/CSV의 파일명과 항목(컬럼)을 보고 데이터 종류를 자동 판별합니다."""
+    fname = (original_name or file_path.name).lower()
+    cols_text = ""
+    try:
+        df = read_table_file(file_path)
+        cols_text = " ".join(str(c) for c in df.columns)
+    except Exception:
+        cols_text = ""
+
+    if any(k in cols_text for k in ("토석채취허가업소명", "허가지도로명주소", "토석채취용도")) or "토석채취" in fname:
+        return "quarry"
+    if any(k in cols_text for k in ("공장대표주소", "단지명")) or ("업종명" in cols_text and "생산품" in cols_text) or "등록공장" in fname:
+        return "factory"
+    if "agris" in fname or "골재채취" in fname or ("등록업종" in cols_text and "사업체명" in cols_text):
+        return "agris"
+    return "tocycle"
+
+
 def run_survey_pipeline(
     api_key: str,
     site_name: str,
@@ -128,12 +148,9 @@ def run_survey_pipeline(
     use_krmc_remicon: bool,
     krmc_only_for_remicon: bool,
     public_csv_only: bool,
-    agris_file,
+    extra_data_files: List | None,
     bundled_agris_path: Path | None,
-    tocycle_file,
     bundled_tocycle_path: Path | None,
-    quarry_file,
-    factory_file,
 ) -> Dict:
     cache_path = Path(tempfile.gettempdir()) / "material_survey_geocode_cache.json"
     api = KakaoAPIClient(api_key, cache_path=cache_path)
@@ -198,58 +215,66 @@ def run_survey_pipeline(
                         )
             st.write(f"→ 시내 사무실·본사·비생산 업체 {filtered_out_count}건 자동 제외됨")
 
-        st.write("3/5 토싸이클(TOCYCLE)·공공데이터 연동 및 중복 병합 중...")
+        st.write("3/5 관련 데이터(내장·추가 DB) 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
         agris_count = 0
         tocycle_count = 0
+        uploaded_kinds = set()
         try:
-            active_agris_path = None
-            if agris_file is not None:
-                active_agris_path = save_uploaded_to_temp(agris_file)
-                temp_paths.append(active_agris_path)
-            elif bundled_agris_path is not None and bundled_agris_path.exists():
-                active_agris_path = bundled_agris_path
+            for up_file in (extra_data_files or []):
+                u_path = save_uploaded_to_temp(up_file)
+                temp_paths.append(u_path)
+                kind = detect_uploaded_db_kind(u_path, getattr(up_file, "name", ""))
+                uploaded_kinds.add(kind)
 
-            if active_agris_path is not None:
+                if kind == "quarry":
+                    if "석산골재" in selected_categories:
+                        quarries = load_quarry_csv(u_path, api, site_lat, site_lng, site_sido, radius_km)
+                        st.write(f"→ 토석채취허가업체({up_file.name}) {len(quarries)}건 반영")
+                        all_sources.extend(quarries)
+                elif kind == "factory":
+                    factories = load_factory_csv(u_path, api, site_lat, site_lng, site_sido, radius_km)
+                    factories = [f for f in factories if f.category in selected_categories]
+                    st.write(f"→ 전국등록공장현황({up_file.name}) {len(factories)}건 반영")
+                    all_sources.extend(factories)
+                elif kind == "agris":
+                    ag_items, ag_excl = load_agris_file(
+                        u_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                    )
+                    ag_items = [x for x in ag_items if x.category in selected_categories]
+                    agris_count += len(ag_items)
+                    filtered_out_count += ag_excl
+                    st.write(f"→ 골재정보시스템({up_file.name}) 현장·공장 {len(ag_items)}개소 반영 (사무실 {ag_excl}건 제외)")
+                    all_sources.extend(ag_items)
+                else:
+                    tc_items, tc_excl = load_tocycle_file(
+                        u_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                    )
+                    tc_items = [x for x in tc_items if x.category in selected_categories]
+                    tocycle_count += len(tc_items)
+                    filtered_out_count += tc_excl
+                    st.write(f"→ 추가 데이터({up_file.name}) 현장·공장 {len(tc_items)}개소 반영 (사무실 {tc_excl}건 제외)")
+                    all_sources.extend(tc_items)
+
+            if "agris" not in uploaded_kinds and bundled_agris_path is not None and bundled_agris_path.exists():
                 ag_items, ag_excl = load_agris_file(
-                    active_agris_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                    bundled_agris_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
                 )
                 ag_items = [x for x in ag_items if x.category in selected_categories]
-                agris_count = len(ag_items)
+                agris_count += len(ag_items)
                 filtered_out_count += ag_excl
-                st.write(f"→ 골재정보시스템(AGRIS) 현장·공장 {agris_count}개소 반영 (사무실 {ag_excl}건 제외)")
+                st.write(f"→ 골재정보시스템 내장 DB 현장·공장 {len(ag_items)}개소 반영 (사무실 {ag_excl}건 제외)")
                 all_sources.extend(ag_items)
-            active_tocycle_path = None
-            if tocycle_file is not None:
-                active_tocycle_path = save_uploaded_to_temp(tocycle_file)
-                temp_paths.append(active_tocycle_path)
-            elif bundled_tocycle_path is not None and bundled_tocycle_path.exists():
-                active_tocycle_path = bundled_tocycle_path
 
-            if active_tocycle_path is not None:
+            if "tocycle" not in uploaded_kinds and bundled_tocycle_path is not None and bundled_tocycle_path.exists():
                 tc_items, tc_excl = load_tocycle_file(
-                    active_tocycle_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                    bundled_tocycle_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
                 )
                 tc_items = [x for x in tc_items if x.category in selected_categories]
-                tocycle_count = len(tc_items)
-                tocycle_excluded = tc_excl
+                tocycle_count += len(tc_items)
                 filtered_out_count += tc_excl
-                st.write(f"→ 토싸이클(TOCYCLE) 현장·공장 {tocycle_count}개소 반영 (사무실 {tc_excl}건 제외)")
+                st.write(f"→ 토싸이클 내장 DB 현장·공장 {len(tc_items)}개소 반영 (사무실 {tc_excl}건 제외)")
                 all_sources.extend(tc_items)
-            if quarry_file is not None and "석산골재" in selected_categories:
-                q_path = save_uploaded_to_temp(quarry_file)
-                temp_paths.append(q_path)
-                quarries = load_quarry_csv(q_path, api, site_lat, site_lng, site_sido, radius_km)
-                st.write(f"→ 토석채취허가업체(석산) {len(quarries)}건 반영")
-                all_sources.extend(quarries)
-
-            if factory_file is not None:
-                f_path = save_uploaded_to_temp(factory_file)
-                temp_paths.append(f_path)
-                factories = load_factory_csv(f_path, api, site_lat, site_lng, site_sido, radius_km)
-                factories = [f for f in factories if f.category in selected_categories]
-                st.write(f"→ 전국등록공장현황 {len(factories)}건 반영")
-                all_sources.extend(factories)
         finally:
             for p in temp_paths:
                 p.unlink(missing_ok=True)
@@ -377,7 +402,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("골재정보시스템(AGRIS) · 토싸이클 연동")
+    st.subheader("관련 데이터 추가")
     bundled_agris_path = find_bundled_db_file("agris_db")
     if bundled_agris_path is not None:
         st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
@@ -385,27 +410,15 @@ with st.sidebar:
     if bundled_tocycle_path is not None:
         st.success(f"토싸이클 내장 DB 자동 연결됨 ({bundled_tocycle_path.name})")
 
-    agris_file = st.file_uploader(
-        "골재정보시스템(agris.go.kr) 업체 목록 (.xlsx / .csv)",
+    extra_data_files = st.file_uploader(
+        "업체 목록 파일 추가 (.xlsx / .xls / .csv)",
         type=["xlsx", "xls", "csv"],
-        help="골재정보시스템에서 내려받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 석산골재·골재 공장을 반영합니다.",
+        accept_multiple_files=True,
+        help="골재정보시스템(AGRIS), 토싸이클(TOCYCLE), 토석채취허가업체, 전국등록공장현황 파일을 한 칸에 여러 개 올릴 수 있습니다. 파일 형식을 자동으로 판별해 반영합니다.",
     )
-    tocycle_file = st.file_uploader(
-        "토싸이클(tocycle.com) 업체 목록 (.xlsx / .csv)",
-        type=["xlsx", "xls", "csv"],
-        help="토싸이클에서 받은 엑셀/CSV를 올리면 사무실을 자동 제외하고 사토장·토취장·순환골재·골재를 반영합니다.",
-    )
-    quarry_file = st.file_uploader(
-        "전국토석채취허가업체표준데이터 (.csv)",
-        type=["csv"],
-    )
-    factory_file = st.file_uploader(
-        "전국등록공장현황 (.csv)",
-        type=["csv"],
-    )
-    has_any_db = any([agris_file, bundled_agris_path, tocycle_file, bundled_tocycle_path, quarry_file, factory_file])
+    has_any_db = bool(extra_data_files) or any([bundled_agris_path, bundled_tocycle_path])
     public_csv_only = st.checkbox(
-        "토싸이클·공공데이터 DB만 단독 조회 (카카오맵 제외)",
+        "추가·내장 데이터만 단독 조회 (카카오맵 제외)",
         value=False,
         disabled=not has_any_db,
     )
@@ -436,12 +449,9 @@ if run_clicked:
                 use_krmc_remicon=use_krmc_remicon,
                 krmc_only_for_remicon=krmc_only_for_remicon,
                 public_csv_only=public_csv_only,
-                agris_file=agris_file,
+                extra_data_files=extra_data_files,
                 bundled_agris_path=bundled_agris_path,
-                tocycle_file=tocycle_file,
                 bundled_tocycle_path=bundled_tocycle_path,
-                quarry_file=quarry_file,
-                factory_file=factory_file,
             )
         except Exception as exc:
             st.error(f"조사 중 오류가 발생했습니다: {exc}")
