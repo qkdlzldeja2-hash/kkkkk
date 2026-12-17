@@ -29,6 +29,7 @@ from material_source_survey import (
     deduplicate_sources,
     evaluate_feasibility,
     export_excel,
+    export_illustrator_svg,
     export_radius_map,
     fetch_krmc_remicon_sources,
     haversine_km,
@@ -158,14 +159,18 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
     safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", proj.get("project_name") or site_name)
     excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
     map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
+    svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         excel_path = Path(tmpdir) / excel_filename
         map_path = Path(tmpdir) / map_filename
         export_excel(sources, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
+        svg_path = Path(tmpdir) / svg_filename
         export_radius_map(sources, site_name, site_address, site_lat, site_lng, radius_km, map_path)
+        export_illustrator_svg(sources, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
         excel_bytes = excel_path.read_bytes()
         map_html = map_path.read_text(encoding="utf-8")
+        svg_text = svg_path.read_text(encoding="utf-8")
 
     return {
         "site_name": site_name,
@@ -181,6 +186,8 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
         "excel_filename": excel_filename,
         "map_html": map_html,
         "map_filename": map_filename,
+        "svg_text": svg_text,
+        "svg_filename": svg_filename,
         "loaded_from_project": proj.get("project_name", ""),
         "filter_mode": "strict",
         "public_csv_only": False,
@@ -413,15 +420,19 @@ def run_survey_pipeline(
         safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", site_name)
         excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
         map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
+        svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             excel_path = Path(tmpdir) / excel_filename
             map_path = Path(tmpdir) / map_filename
             export_excel(merged, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
+            svg_path = Path(tmpdir) / svg_filename
             export_radius_map(merged, site_name, site_address, site_lat, site_lng, radius_km, map_path)
+            export_illustrator_svg(merged, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
 
             excel_bytes = excel_path.read_bytes()
             map_html = map_path.read_text(encoding="utf-8")
+            svg_text = svg_path.read_text(encoding="utf-8")
 
         status.update(label="재료원 기초조사가 완료되었습니다!", state="complete", expanded=False)
 
@@ -661,10 +672,10 @@ with main_tab_survey:
             for col, (label, val, delta) in zip(row_cols, row_items):
                 col.metric(label, val, delta)
 
-        dl_col1, dl_col2 = st.columns(2)
+        dl_col1, dl_col2, dl_col3 = st.columns(3)
         with dl_col1:
             st.download_button(
-                label="📊 엑셀 조사표 다운로드 (.xlsx)",
+                label="📊 엑셀 조사표 (.xlsx)",
                 data=result["excel_bytes"],
                 file_name=result["excel_filename"],
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -672,10 +683,18 @@ with main_tab_survey:
             )
         with dl_col2:
             st.download_button(
-                label="🗺️ 반경 지도 다운로드 (.html)",
+                label="🗺️ 반경 지도 (.html)",
                 data=result["map_html"].encode("utf-8"),
                 file_name=result["map_filename"],
                 mime="text/html",
+                use_container_width=True,
+            )
+        with dl_col3:
+            st.download_button(
+                label="🎨 일러스트 위치도 (.svg)",
+                data=result.get("svg_text", "").encode("utf-8"),
+                file_name=result.get("svg_filename", "재료원_일러스트위치도.svg"),
+                mime="image/svg+xml",
                 use_container_width=True,
             )
 

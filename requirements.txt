@@ -7,3 +7,4 @@ python-calamine
 lxml
 beautifulsoup4
 folium
+pillow

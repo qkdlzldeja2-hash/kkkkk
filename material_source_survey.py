@@ -1564,6 +1564,213 @@ def export_excel(
     wb.save(output_path)
 
 
+
+def _fetch_basemap_png_base64(
+    center_lat: float,
+    center_lng: float,
+    zoom: int,
+    canvas_w: int,
+    canvas_h: int,
+) -> Optional[str]:
+    """Web Mercator 타일(CartoDB Voyager / OSM)을 이어 붙여 배경 지도 PNG(base64)를 생성합니다."""
+    import base64
+    from io import BytesIO
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    tile_size = 256
+    n = 2 ** zoom
+    cx_world = (center_lng + 180.0) / 360.0 * n * tile_size
+    lat_rad = math.radians(center_lat)
+    cy_world = (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * n * tile_size
+
+    left_px = cx_world - canvas_w / 2.0
+    top_px = cy_world - canvas_h / 2.0
+    right_px = left_px + canvas_w
+    bottom_px = top_px + canvas_h
+
+    tx_min = int(math.floor(left_px / tile_size))
+    tx_max = int(math.floor(right_px / tile_size))
+    ty_min = int(math.floor(top_px / tile_size))
+    ty_max = int(math.floor(bottom_px / tile_size))
+
+    mosaic_w = (tx_max - tx_min + 1) * tile_size
+    mosaic_h = (ty_max - ty_min + 1) * tile_size
+    mosaic = Image.new("RGB", (mosaic_w, mosaic_h), (244, 246, 248))
+
+    tile_urls = [
+        "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
+        "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    ]
+    headers = {"User-Agent": "MaterialSourceSurveyApp/1.0 (contact@example.com)"}
+    fetched_any = False
+
+    session = requests.Session()
+    for tx in range(tx_min, tx_max + 1):
+        for ty in range(ty_min, ty_max + 1):
+            if ty < 0 or ty >= n:
+                continue
+            tx_wrap = tx % n
+            tile_img = None
+            for tmpl in tile_urls:
+                try:
+                    resp = session.get(tmpl.format(z=zoom, x=tx_wrap, y=ty), headers=headers, timeout=4)
+                    if resp.status_code == 200 and resp.content:
+                        tile_img = Image.open(BytesIO(resp.content)).convert("RGB")
+                        fetched_any = True
+                        break
+                except Exception:
+                    continue
+            if tile_img is not None:
+                mosaic.paste(tile_img, ((tx - tx_min) * tile_size, (ty - ty_min) * tile_size))
+
+    if not fetched_any:
+        return None
+
+    crop_x = int(round(left_px - tx_min * tile_size))
+    crop_y = int(round(top_px - ty_min * tile_size))
+    cropped = mosaic.crop((crop_x, crop_y, crop_x + canvas_w, crop_y + canvas_h))
+    buf = BytesIO()
+    cropped.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def export_illustrator_svg(
+    sources: List[MaterialSource],
+    site_name: str,
+    site_address: str,
+    site_lat: float,
+    site_lng: float,
+    radius_km: float,
+    out_path: str | Path,
+    fetch_basemap: bool = True,
+) -> Path:
+    """
+    Adobe Illustrator 편집용 벡터 위치도(.svg)를 생성합니다.
+    구성: 01_배경지도 + 02_반경원 + 03_자재별_아이콘 + 04_현장_아이콘 (표제란·범례·글자 없는 깔끔한 도면용)
+    """
+    from xml.sax.saxutils import escape as xml_esc
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    W, H = 1200, 1200
+    cx, cy = W / 2.0, H / 2.0
+    r_km = max(float(radius_km), 5.0)
+    cos_lat = math.cos(math.radians(site_lat))
+
+    # 반경원(지름 2*r_km)이 1200px 캔버스 안에 여유 있게 들어오는 최적 줌 레벨 선택
+    zoom = 10
+    for z_cand in range(14, 6, -1):
+        m_per_px_cand = 156543.03392 * cos_lat / (2 ** z_cand)
+        if (r_km * 1000.0 / m_per_px_cand) <= 520.0:
+            zoom = z_cand
+            break
+
+    m_per_px = 156543.03392 * cos_lat / (2 ** zoom)
+    n = 2 ** zoom
+    tile_size = 256.0
+
+    def world_xy(lat: float, lng: float) -> Tuple[float, float]:
+        wx = (lng + 180.0) / 360.0 * n * tile_size
+        lr = math.radians(lat)
+        wy = (1.0 - math.log(math.tan(lr) + 1.0 / math.cos(lr)) / math.pi) / 2.0 * n * tile_size
+        return wx, wy
+
+    site_wx, site_wy = world_xy(site_lat, site_lng)
+
+    def to_canvas(lat: float, lng: float) -> Tuple[float, float]:
+        wx, wy = world_xy(lat, lng)
+        return cx + (wx - site_wx), cy + (wy - site_wy)
+
+    # 자재별 아이콘 색상
+    svg_colors = {
+        "아스콘": "#D9381E",
+        "레미콘": "#1F5AA6",
+        "골재": "#2E8B57",
+        "석산골재": "#7B3F9E",
+        "순환골재": "#0E8A8A",
+        "건설폐기물": "#8B5A2B",
+        "사토장": "#D97706",
+        "토취장": "#C02677",
+    }
+
+    basemap_b64 = _fetch_basemap_png_base64(site_lat, site_lng, zoom, W, H) if fetch_basemap else None
+
+    parts: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        # Layer 1: 배경 지도
+        '  <g id="01_배경지도">',
+        f'    <rect x="0" y="0" width="{W}" height="{H}" fill="#F4F6F8"/>',
+    ]
+    if basemap_b64:
+        parts.append(f'    <image x="0" y="0" width="{W}" height="{H}" href="data:image/png;base64,{basemap_b64}" preserveAspectRatio="none"/>')
+    parts.append('  </g>')
+
+    # Layer 2: 반경원 (10km 단위 + 외곽 반경원)
+    parts.append('  <g id="02_반경원">')
+    ring_steps: List[float] = []
+    step_val = 10.0 if r_km >= 20 else 5.0
+    cur_r = step_val
+    while cur_r < r_km - 1e-6:
+        ring_steps.append(cur_r)
+        cur_r += step_val
+    ring_steps.append(r_km)
+
+    for rk in ring_steps:
+        rp = rk * 1000.0 / m_per_px
+        is_outer = abs(rk - r_km) < 1e-6
+        stroke_c = "#1D4ED8" if is_outer else "#475569"
+        stroke_w = "2.4" if is_outer else "1.4"
+        dash = "10,6" if is_outer else "5,5"
+        parts.append(
+            f'    <circle id="반경_{rk:.0f}km" cx="{cx:.1f}" cy="{cy:.1f}" r="{rp:.1f}" '
+            f'fill="none" stroke="{stroke_c}" stroke-width="{stroke_w}" stroke-dasharray="{dash}"/>'
+        )
+    parts.append('  </g>')
+
+    # Layer 3: 자재별 아이콘 (카테고리별 하위 그룹)
+    parts.append('  <g id="03_자재별_아이콘">')
+    by_cat: Dict[str, List[Tuple[MaterialSource, float, float]]] = {}
+    for s in sources:
+        px, py = to_canvas(s.lat, s.lng)
+        if 10 <= px <= W - 10 and 10 <= py <= H - 10:
+            by_cat.setdefault(s.category, []).append((s, px, py))
+
+    for cat, items in by_cat.items():
+        color = svg_colors.get(cat, "#334155")
+        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
+        parts.append(f'    <g id="아이콘_{safe_cat_id}">')
+        for s, px, py in items:
+            # 깔끔한 지도 핀(물방울 + 중심 흰 점) 벡터 아이콘
+            parts.append(
+                f'      <g id="{xml_esc(re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", s.name))}" transform="translate({px:.1f},{py:.1f})">'
+                f'<path d="M0,-20 C-7.5,-20 -13,-14.5 -13,-7.5 C-13,1.5 0,12 0,12 C0,12 13,1.5 13,-7.5 C13,-14.5 7.5,-20 0,-20 Z" '
+                f'fill="{color}" stroke="#FFFFFF" stroke-width="1.8"/>'
+                f'<circle cx="0" cy="-7.5" r="4.2" fill="#FFFFFF"/>'
+                f'</g>'
+            )
+        parts.append('    </g>')
+    parts.append('  </g>')
+
+    # Layer 4: 현장 위치 아이콘 (빨간 별표 핀)
+    parts.append('  <g id="04_현장_아이콘">')
+    star_pts = []
+    for i in range(10):
+        ang = math.radians(-90 + i * 36)
+        rr = 14.0 if i % 2 == 0 else 6.0
+        star_pts.append(f"{cx + rr * math.cos(ang):.1f},{cy + rr * math.sin(ang):.1f}")
+    parts.append(f'    <circle cx="{cx:.1f}" cy="{cy:.1f}" r="18" fill="#DC2626" fill-opacity="0.22" stroke="#DC2626" stroke-width="1.5"/>')
+    parts.append(f'    <polygon points="{" ".join(star_pts)}" fill="#DC2626" stroke="#FFFFFF" stroke-width="2"/>')
+    parts.append('  </g>')
+    parts.append('</svg>')
+
+    out_path.write_text("\n".join(parts), encoding="utf-8")
+    return out_path
+
 def export_radius_map(
     sources: List[MaterialSource],
     site_name: str,
