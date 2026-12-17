@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 """
 토목공사 재료원 기초조사 자동화 - 팀 공유 및 웹 배포용 Streamlit 앱
-
-실행 방법:
-- 로컬 PC: run_material_survey.bat 더블클릭
-- 무료 웹 배포: GitHub에 폴더 파일 업로드 후 Streamlit Community Cloud 연결
-  (Secrets에 KAKAO_REST_API_KEY, 선택적으로 TEAM_PASSWORD 등록 가능)
+- 실제 제조공장·채취장만 필터링(본사·사무실·영업소·빌딩 층/호수 제외) 옵션 기본 활성화
 """
 
 from __future__ import annotations
@@ -44,7 +40,6 @@ st.set_page_config(
 
 
 def get_secret(key: str, default: str = "") -> str:
-    """Streamlit Cloud Secrets 또는 환경변수에서 설정값을 안전하게 읽습니다."""
     try:
         if key in st.secrets:
             return str(st.secrets[key]).strip()
@@ -53,7 +48,6 @@ def get_secret(key: str, default: str = "") -> str:
     return os.getenv(key, default).strip()
 
 
-# 선택적 사내 비밀번호 잠금 (Streamlit Cloud Secrets에 TEAM_PASSWORD를 넣었을 때만 작동)
 team_password = get_secret("TEAM_PASSWORD", "")
 if team_password:
     if not st.session_state.get("team_authenticated"):
@@ -108,6 +102,7 @@ def run_survey_pipeline(
     radius_km: float,
     selected_categories: List[str],
     max_directions: int,
+    strict_plant_only: bool,
     quarry_file,
     factory_file,
 ) -> Dict:
@@ -124,6 +119,7 @@ def run_survey_pipeline(
         st.write(f"→ 확인된 위치: {site_sido} {site_geo['sigungu']} ({site_lat:.5f}, {site_lng:.5f})")
 
         all_sources: List[MaterialSource] = []
+        filtered_out_count = 0
 
         st.write(f"2/5 카카오 로컬 API 격자 검색 중 (반경 {radius_km:.0f}km)...")
         for cat in selected_categories:
@@ -132,14 +128,17 @@ def run_survey_pipeline(
                 docs = api.search_keyword_grid(site_lat, site_lng, radius_km, kw)
                 for doc in docs:
                     name = doc.get("place_name", "").strip()
-                    if is_noise_place(name, doc.get("category_name", "")):
+                    cat_name = doc.get("category_name", "")
+                    addr = doc.get("road_address_name") or doc.get("address_name") or ""
+                    if is_noise_place(name, cat_name, addr, strict_plant_only=strict_plant_only):
+                        filtered_out_count += 1
                         continue
                     lat, lng = float(doc["y"]), float(doc["x"])
                     all_sources.append(
                         MaterialSource(
                             category=cat,
                             name=name,
-                            address=doc.get("road_address_name") or doc.get("address_name") or "",
+                            address=addr,
                             lat=lat,
                             lng=lng,
                             phone=doc.get("phone", ""),
@@ -148,6 +147,9 @@ def run_survey_pipeline(
                             straight_km=round(haversine_km(site_lat, site_lng, lat, lng), 2),
                         )
                     )
+
+        if strict_plant_only:
+            st.write(f"→ 사무실·본사·영업소·비생산 업체 {filtered_out_count}건 자동 제외됨")
 
         st.write("3/5 공공데이터 CSV 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
@@ -171,7 +173,7 @@ def run_survey_pipeline(
                 p.unlink(missing_ok=True)
 
         merged = deduplicate_sources(all_sources)
-        st.write(f"→ 중복 병합 완료: 총 {len(merged)}개소")
+        st.write(f"→ 중복 병합 완료: 총 {len(merged)}개소 (제조공장·채취장)")
 
         st.write("4/5 카카오모빌리티 자동차 길찾기 API로 실주행거리·소요시간 계산 중...")
         progress_bar = st.progress(0)
@@ -219,6 +221,8 @@ def run_survey_pipeline(
         "radius_km": radius_km,
         "selected_categories": selected_categories,
         "sources": merged,
+        "filtered_out_count": filtered_out_count,
+        "strict_plant_only": strict_plant_only,
         "excel_bytes": excel_bytes,
         "excel_filename": excel_filename,
         "map_html": map_html,
@@ -253,6 +257,11 @@ with st.sidebar:
         options=list(MATERIAL_CATEGORIES.keys()),
         default=list(MATERIAL_CATEGORIES.keys()),
     )
+    strict_plant_only = st.checkbox(
+        "생산공장·채취장만 표시 (사무실·영업소 제외)",
+        value=True,
+        help="본사, 영업소, 빌딩 층/호수, 운송·도소매 업체를 자동으로 걸러냅니다.",
+    )
     max_directions = st.number_input(
         "자재별 길찾기 최대 조회 수",
         min_value=5,
@@ -276,7 +285,7 @@ with st.sidebar:
 
 
 st.title("🏗️ 토목공사 재료원 기초조사 자동화")
-st.caption("현장 주소와 반경을 입력하면 아스콘·레미콘·골재·석산 후보의 실주행거리와 소요시간을 자동 산출합니다.")
+st.caption("현장 주소와 반경을 입력하면 실제 생산공장·채취장(아스콘·레미콘·골재·석산)의 실주행거리와 소요시간을 자동 산출합니다.")
 
 if run_clicked:
     if not api_key.strip():
@@ -294,6 +303,7 @@ if run_clicked:
                 radius_km=float(radius_km),
                 selected_categories=selected_categories,
                 max_directions=int(max_directions),
+                strict_plant_only=strict_plant_only,
                 quarry_file=quarry_file,
                 factory_file=factory_file,
             )
@@ -306,8 +316,14 @@ result = st.session_state.get("survey_result")
 if result:
     sources: List[MaterialSource] = result["sources"]
 
+    if result.get("strict_plant_only"):
+        st.caption(
+            f"✅ 생산공장·채취장 필터 적용 중 "
+            f"(본사·사무실·빌딩 입주·비생산 업체 {result.get('filtered_out_count', 0)}건 제외)"
+        )
+
     metric_cols = st.columns(len(result["selected_categories"]) + 1)
-    metric_cols[0].metric("총 수집 업체", f"{len(sources)}개소")
+    metric_cols[0].metric("총 생산공장·채취장", f"{len(sources)}개소")
     for idx, cat in enumerate(result["selected_categories"], start=1):
         cnt = sum(1 for s in sources if s.category == cat)
         good_cnt = sum(1 for s in sources if s.category == cat and s.feasibility.startswith("적정"))
@@ -334,13 +350,13 @@ if result:
     st.subheader(f"반경 지도 미리보기 ({result['site_name']} · 반경 {result['radius_km']:.0f}km)")
     components.html(result["map_html"], height=560, scrolling=False)
 
-    st.subheader("자재별 후보 업체 목록 (실주행거리 순)")
+    st.subheader("자재별 생산공장·채취장 목록 (실주행거리 순)")
     tabs = st.tabs(result["selected_categories"])
     for tab, cat in zip(tabs, result["selected_categories"]):
         with tab:
             df = sources_to_dataframe(sources, cat)
             if df.empty:
-                st.info(f"반경 {result['radius_km']:.0f}km 이내에서 검색된 {cat} 업체가 없습니다.")
+                st.info(f"반경 {result['radius_km']:.0f}km 이내에서 검색된 {cat} 생산공장이 없습니다.")
             else:
                 st.dataframe(
                     df,
