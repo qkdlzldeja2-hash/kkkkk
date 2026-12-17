@@ -1218,6 +1218,74 @@ def load_agris_file(
     )
 
 
+
+def load_ascon_file(
+    file_path: str | Path,
+    api: KakaoAPIClient,
+    site_lat: float,
+    site_lng: float,
+    site_sido: str,
+    radius_km: float,
+) -> List[MaterialSource]:
+    """한국아스콘공업협동조합연합회 공식 전국 아스콘 업체 현황(ascon_db.csv/.xlsx)을 읽어 반경 내 공장만 반환합니다."""
+    df = read_table_file(file_path)
+    col_name = pick_column(df, ["업체명", "사업체명", "상호", "회사명"])
+    col_addr = pick_column(df, ["주소", "소재지", "도로명주소", "지번주소"])
+    col_kind = pick_column(df, ["구분", "유형"])
+    col_phone = pick_column(df, ["전화번호", "TEL", "연락처"])
+    col_ceo = pick_column(df, ["대표자", "대표자명"])
+
+    if not col_name or not col_addr:
+        return []
+
+    neighbors = get_neighbor_sidos(site_sido)
+    if neighbors:
+        pattern = "|".join(neighbors)
+        df = df[df[col_addr].astype(str).str.contains(pattern, na=False)]
+
+    sources: List[MaterialSource] = []
+    seen = set()
+    for _, row in df.iterrows():
+        kind_val = str(row.get(col_kind) or "").replace(" ", "") if col_kind else ""
+        if "사무실" in kind_val:
+            continue
+        name = str(row.get(col_name) or "").strip()
+        raw_addr = str(row.get(col_addr) or "").strip()
+        if not name or not raw_addr or name.lower() == "nan" or raw_addr.lower() == "nan":
+            continue
+        key = (normalize_name(name), raw_addr)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        geo = api.geocode(raw_addr)
+        if not geo:
+            continue
+        dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
+        if dist > radius_km:
+            continue
+
+        phone = str(row.get(col_phone) or "").strip() if col_phone else ""
+        if phone.lower() == "nan":
+            phone = ""
+        ceo = str(row.get(col_ceo) or "").strip() if col_ceo else ""
+        note = f"대표: {ceo}" if ceo and ceo.lower() != "nan" else ""
+
+        sources.append(
+            MaterialSource(
+                category="아스콘",
+                name=name,
+                address=geo.get("address") or raw_addr,
+                lat=geo["lat"],
+                lng=geo["lng"],
+                phone=phone,
+                source_type="아스콘연합회(공식DB)",
+                straight_km=round(dist, 2),
+            )
+        )
+    api.save_cache()
+    return sources
+
 # =============================================================================
 # 6. 중복 병합 및 적합성 판정
 # =============================================================================

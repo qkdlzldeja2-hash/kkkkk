@@ -31,6 +31,7 @@ from material_source_survey import (
     load_factory_csv,
     load_quarry_csv,
     load_agris_file,
+    load_ascon_file,
     load_tocycle_file,
     read_table_file,
 )
@@ -132,6 +133,8 @@ def detect_uploaded_db_kind(file_path: Path, original_name: str = "") -> str:
         return "quarry"
     if any(k in cols_text for k in ("공장대표주소", "단지명")) or ("업종명" in cols_text and "생산품" in cols_text) or "등록공장" in fname:
         return "factory"
+    if "ascon" in fname or "아스콘" in fname:
+        return "ascon"
     if "agris" in fname or "골재채취" in fname or ("등록업종" in cols_text and "사업체명" in cols_text):
         return "agris"
     return "tocycle"
@@ -150,6 +153,7 @@ def run_survey_pipeline(
     public_csv_only: bool,
     extra_data_files: List | None,
     bundled_agris_path: Path | None,
+    bundled_ascon_path: Path | None,
     bundled_tocycle_path: Path | None,
 ) -> Dict:
     cache_path = Path(tempfile.gettempdir()) / "material_survey_geocode_cache.json"
@@ -218,6 +222,7 @@ def run_survey_pipeline(
         st.write("3/5 관련 데이터(내장·추가 DB) 연동 및 중복 병합 중...")
         temp_paths: List[Path] = []
         agris_count = 0
+        ascon_count = 0
         tocycle_count = 0
         uploaded_kinds = set()
         try:
@@ -237,6 +242,12 @@ def run_survey_pipeline(
                     factories = [f for f in factories if f.category in selected_categories]
                     st.write(f"→ 전국등록공장현황({up_file.name}) {len(factories)}건 반영")
                     all_sources.extend(factories)
+                elif kind == "ascon":
+                    if "아스콘" in selected_categories:
+                        as_items = load_ascon_file(u_path, api, site_lat, site_lng, site_sido, radius_km)
+                        ascon_count += len(as_items)
+                        st.write(f"→ 아스콘연합회({up_file.name}) 공식 공장 {len(as_items)}개소 반영")
+                        all_sources.extend(as_items)
                 elif kind == "agris":
                     ag_items, ag_excl = load_agris_file(
                         u_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
@@ -255,6 +266,12 @@ def run_survey_pipeline(
                     filtered_out_count += tc_excl
                     st.write(f"→ 추가 데이터({up_file.name}) 현장·공장 {len(tc_items)}개소 반영 (사무실 {tc_excl}건 제외)")
                     all_sources.extend(tc_items)
+
+            if "ascon" not in uploaded_kinds and "아스콘" in selected_categories and bundled_ascon_path is not None and bundled_ascon_path.exists():
+                as_items = load_ascon_file(bundled_ascon_path, api, site_lat, site_lng, site_sido, radius_km)
+                ascon_count += len(as_items)
+                st.write(f"→ 한국아스콘공업협동조합연합회 공식 내장 DB 공장 {len(as_items)}개소 반영")
+                all_sources.extend(as_items)
 
             if "agris" not in uploaded_kinds and bundled_agris_path is not None and bundled_agris_path.exists():
                 ag_items, ag_excl = load_agris_file(
@@ -331,6 +348,7 @@ def run_survey_pipeline(
         "filtered_out_count": filtered_out_count,
         "krmc_count": krmc_count,
         "agris_count": agris_count,
+        "ascon_count": ascon_count,
         "tocycle_count": tocycle_count,
         "krmc_succeeded": krmc_succeeded,
         "krmc_warning": krmc_warning,
@@ -408,6 +426,9 @@ with st.sidebar:
         st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
     if use_krmc_remicon:
         st.success("한국레미콘공업협동조합 연합회 내장 DB 자동 연결됨")
+    bundled_ascon_path = find_bundled_db_file("ascon_db")
+    if bundled_ascon_path is not None:
+        st.success(f"한국아스콘공업협동조합연합회 내장 DB 자동 연결됨 ({bundled_ascon_path.name})")
     bundled_tocycle_path = find_bundled_db_file("tocycle_db")
     if bundled_tocycle_path is not None:
         st.success(f"토싸이클 내장 DB 자동 연결됨 ({bundled_tocycle_path.name})")
@@ -418,7 +439,7 @@ with st.sidebar:
         accept_multiple_files=True,
         help="골재정보시스템(AGRIS), 토싸이클(TOCYCLE), 토석채취허가업체, 전국등록공장현황 파일을 한 칸에 여러 개 올릴 수 있습니다. 파일 형식을 자동으로 판별해 반영합니다.",
     )
-    has_any_db = bool(extra_data_files) or any([bundled_agris_path, bundled_tocycle_path])
+    has_any_db = bool(extra_data_files) or any([bundled_agris_path, bundled_ascon_path, bundled_tocycle_path])
     public_csv_only = st.checkbox(
         "추가·내장 데이터만 단독 조회 (카카오맵 제외)",
         value=False,
@@ -453,6 +474,7 @@ if run_clicked:
                 public_csv_only=public_csv_only,
                 extra_data_files=extra_data_files,
                 bundled_agris_path=bundled_agris_path,
+                bundled_ascon_path=bundled_ascon_path,
                 bundled_tocycle_path=bundled_tocycle_path,
             )
         except Exception as exc:
@@ -467,6 +489,8 @@ if result:
     status_notes = []
     if result.get("krmc_succeeded"):
         status_notes.append(f"레미콘연합회 공식 공장 {result.get('krmc_count', 0)}개소 연동")
+    if result.get("ascon_count", 0) > 0:
+        status_notes.append(f"아스콘연합회 공식 공장 {result.get('ascon_count', 0)}개소 반영")
     if result.get("agris_count", 0) > 0:
         status_notes.append(f"골재정보시스템(AGRIS) {result.get('agris_count', 0)}개소 반영")
     if result.get("tocycle_count", 0) > 0:
