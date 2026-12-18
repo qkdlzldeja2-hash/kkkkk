@@ -1571,7 +1571,7 @@ CATEGORY_CODE_PREFIX: Dict[str, str] = {
     "아스콘": "AC",
     "석산골재": "S",
     "골재": "Q",
-    "순환골재": "ET",
+    "순환골재": "E",
     "건설폐기물": "CW",
     "사토장": "SP",
     "토취장": "BR",
@@ -2317,9 +2317,12 @@ def export_hwpx_report(
     out_path: str | Path,
 ) -> Path:
     """
-    업로드하신 '재료원 조사.hwp' 양식을 반영한 한컴오피스 표준 한글 보고서(.hwpx)를 생성합니다.
-    - 한컴오피스 한글(2014~2024) 내장 표준 글꼴(함초롬돋움 / 맑은 고딕) 및 정식 KS X 6101 구조 적용
-    - 주의: 파일 확장자를 .hwp로 직접 바꾸면 깨지므로, .hwpx 그대로 한글에서 더블클릭해 여세요.
+    업로드하신 '250725토목시공_재료원 및 사토장조사.hwp' 양식에 맞춰 섹션별 1페이지에 딱 맞게
+    한컴오피스 표준 한글 보고서(.hwpx)를 생성합니다.
+    - 표지: 사업명 / 재료원 및 사토장 조사 / 작성년월
+    - Ⅰ. 재료원 조사 - 1. 레미콘/아스콘 업체 (지도 칸 + 가. 레미콘 + 나. 아스콘 + 다. 검토결과 -> 1페이지 맞춤)
+    - Ⅰ. 재료원 조사 - 2. 골재 업체 (지도 칸 + 가. 골재 + 나. 순환골재 + 다. 검토결과 -> 1페이지 맞춤)
+    - Ⅱ. 사토장 조사 (사토장·토취장·건설폐기물 조회 결과 있을 시 -> 1페이지 맞춤)
     """
     import zipfile
     from datetime import datetime
@@ -2329,8 +2332,11 @@ def export_hwpx_report(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     code_map = assign_material_codes(sources)
-    today_str = datetime.now().strftime("%Y. %m.")
-    full_date_str = datetime.now().strftime("%Y-%m-%d")
+    ym_str = datetime.now().strftime("%Y. %m")
+
+    # 기준 지역명 추출 (예: "충북 음성군" 등 앞 2단어)
+    addr_tokens = (site_address or "").strip().split()
+    region_label = " ".join(addr_tokens[:2]) if len(addr_tokens) >= 2 else (site_address or site_name)
 
     tbl_counter = [1000]
     para_counter = [1]
@@ -2345,11 +2351,79 @@ def export_hwpx_report(
             f'</hp:p>'
         )
 
+    def make_banner(roman: str, main_title: str, sub_title: str, page_break: bool = True) -> str:
+        """상단 장 제목 배너 (Ⅰ | 재료원 조사 / 건설공사 / 사업명) - 1페이지 맞춤용 컴팩트 박스."""
+        tbl_counter[0] += 1
+        tid = tbl_counter[0]
+        pid = para_counter[0]
+        para_counter[0] += 1
+        pb = "1" if page_break else "0"
+        c0_w, c1_w = 5500, 45524
+        total_w = c0_w + c1_w
+        row_h = 2200
+        return (
+            f'<hp:p id="{pid}" paraPrIDRef="0" styleIDRef="0" pageBreak="{pb}" columnBreak="0" merged="0">'
+            f'<hp:run charPrIDRef="0">'
+            f'<hp:tbl id="{tid}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="1" colCnt="2" cellSpacing="0" borderFillIDRef="2" noAdjust="0">'
+            f'<hp:sz width="{total_w}" widthRelTo="ABSOLUTE" height="{row_h}" heightRelTo="ABSOLUTE" protect="0"/>'
+            f'<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>'
+            f'<hp:outMargin left="0" right="0" top="0" bottom="140"/>'
+            f'<hp:inMargin left="180" right="180" top="60" bottom="60"/>'
+            f'<hp:tr>'
+            f'<hp:tc name="" header="0" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="4">'
+            f'<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">'
+            f'{p_xml(roman, char_pr=7, para_pr=1)}'
+            f'</hp:subList>'
+            f'<hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/>'
+            f'<hp:cellSz width="{c0_w}" height="{row_h}"/><hp:cellMargin left="120" right="120" top="60" bottom="60"/>'
+            f'</hp:tc>'
+            f'<hp:tc name="" header="0" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="3">'
+            f'<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">'
+            f'{p_xml(main_title, char_pr=5, para_pr=0)}'
+            f'{p_xml(sub_title, char_pr=8, para_pr=0)}'
+            f'</hp:subList>'
+            f'<hp:cellAddr colAddr="1" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/>'
+            f'<hp:cellSz width="{c1_w}" height="{row_h}"/><hp:cellMargin left="220" right="180" top="60" bottom="60"/>'
+            f'</hp:tc>'
+            f'</hp:tr>'
+            f'</hp:tbl>'
+            f'</hp:run></hp:p>'
+        )
+
+    def make_map_placeholder(caption: str, box_height: int = 12000) -> str:
+        """지도 삽입용 1칸 박스 (높이를 동적으로 조절해 1페이지 안에 딱 맞게 유지)."""
+        tbl_counter[0] += 1
+        tid = tbl_counter[0]
+        pid = para_counter[0]
+        para_counter[0] += 1
+        total_w = 51024
+        return (
+            f'<hp:p id="{pid}" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
+            f'<hp:run charPrIDRef="0">'
+            f'<hp:tbl id="{tid}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="1" colCnt="1" cellSpacing="0" borderFillIDRef="2" noAdjust="0">'
+            f'<hp:sz width="{total_w}" widthRelTo="ABSOLUTE" height="{box_height}" heightRelTo="ABSOLUTE" protect="0"/>'
+            f'<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>'
+            f'<hp:outMargin left="0" right="0" top="60" bottom="120"/>'
+            f'<hp:inMargin left="180" right="180" top="60" bottom="60"/>'
+            f'<hp:tr>'
+            f'<hp:tc name="" header="0" hasMargin="1" protect="0" editable="0" dirty="0" borderFillIDRef="5">'
+            f'<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="CENTER" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">'
+            f'{p_xml(caption, char_pr=8, para_pr=1)}'
+            f'</hp:subList>'
+            f'<hp:cellAddr colAddr="0" rowAddr="0"/><hp:cellSpan colSpan="1" rowSpan="1"/>'
+            f'<hp:cellSz width="{total_w}" height="{box_height}"/><hp:cellMargin left="120" right="120" top="60" bottom="60"/>'
+            f'</hp:tc>'
+            f'</hp:tr>'
+            f'</hp:tbl>'
+            f'</hp:run></hp:p>'
+        )
+
     def make_table(
         rows: List[List[str]],
         col_widths: List[int],
         header_rows: int = 1,
         center_cols: Optional[set] = None,
+        row_height: int = 1350,
     ) -> str:
         center_cols = center_cols or set()
         tbl_counter[0] += 1
@@ -2363,6 +2437,7 @@ def export_hwpx_report(
         for r_idx, row_vals in enumerate(rows):
             is_hdr = r_idx < header_rows
             tc_parts: List[str] = []
+            rh = int(row_height * 1.15) if is_hdr else row_height
             for c_idx in range(col_cnt):
                 val = str(row_vals[c_idx]) if c_idx < len(row_vals) else ""
                 bf_id = "3" if is_hdr else "2"
@@ -2376,8 +2451,8 @@ def export_hwpx_report(
                     f'</hp:subList>'
                     f'<hp:cellAddr colAddr="{c_idx}" rowAddr="{r_idx}"/>'
                     f'<hp:cellSpan colSpan="1" rowSpan="1"/>'
-                    f'<hp:cellSz width="{w}" height="2400"/>'
-                    f'<hp:cellMargin left="283" right="283" top="142" bottom="142"/>'
+                    f'<hp:cellSz width="{w}" height="{rh}"/>'
+                    f'<hp:cellMargin left="140" right="140" top="55" bottom="55"/>'
                     f'</hp:tc>'
                 )
             tr_parts.append(f'<hp:tr>{"".join(tc_parts)}</hp:tr>')
@@ -2386,93 +2461,136 @@ def export_hwpx_report(
             f'<hp:p id="{pid}" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
             f'<hp:run charPrIDRef="0">'
             f'<hp:tbl id="{tid}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="{row_cnt}" colCnt="{col_cnt}" cellSpacing="0" borderFillIDRef="2" noAdjust="0">'
-            f'<hp:sz width="{total_w}" widthRelTo="ABSOLUTE" height="{row_cnt * 2400}" heightRelTo="ABSOLUTE" protect="0"/>'
+            f'<hp:sz width="{total_w}" widthRelTo="ABSOLUTE" height="{row_cnt * row_height}" heightRelTo="ABSOLUTE" protect="0"/>'
             f'<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>'
-            f'<hp:outMargin left="0" right="0" top="142" bottom="283"/>'
-            f'<hp:inMargin left="283" right="283" top="142" bottom="142"/>'
+            f'<hp:outMargin left="0" right="0" top="50" bottom="110"/>'
+            f'<hp:inMargin left="140" right="140" top="55" bottom="55"/>'
             f'{"".join(tr_parts)}'
             f'</hp:tbl>'
             f'</hp:run></hp:p>'
         )
 
+    def _sort_key_time_dist(s: MaterialSource) -> Tuple[float, float]:
+        t = float(s.drive_min) if s.drive_min is not None else 9999.0
+        d = _source_sort_distance(s)
+        return (t, d)
+
+    def _build_rows(items: List[MaterialSource], company_col: str, max_rows: int = 8) -> Tuple[List[List[str]], List[MaterialSource], int]:
+        sorted_items = sorted(items, key=_sort_key_time_dist)
+        shown = sorted_items[:max_rows]
+        rows: List[List[str]] = [["구분", company_col, "주소", "연락처", "운반거리(km)", "소요시간(min)"]]
+        if shown:
+            for it in shown:
+                code = code_map.get(id(it), "-")
+                dist_txt = f"{it.drive_km:.1f}" if it.drive_km is not None else f"{it.straight_km:.1f}"
+                min_txt = f"{int(round(it.drive_min))}" if it.drive_min is not None else "-"
+                rows.append([code, it.name, it.address, it.phone or "-", dist_txt, min_txt])
+        else:
+            rows.append(["-", "반경 내 해당 업체 없음", "-", "-", "-", "-"])
+        return rows, shown, len(sorted_items)
+
+    def _summary_line(label: str, items: List[MaterialSource], total_cnt: int, max_rows: int = 8) -> str:
+        if not items:
+            return f"ㆍ{region_label} 일대 {radius_km:.0f}km 반경 조사결과 해당 {label} 업체가 검색되지 않음."
+        first_it = items[0]
+        last_it = items[-1]
+        c1 = code_map.get(id(first_it), "")
+        c2 = code_map.get(id(last_it), "")
+        if first_it.drive_min is not None and last_it.drive_min is not None:
+            metric = f"최소 소요시간 {c1} {first_it.name} {int(round(first_it.drive_min))}분 / 최대 소요시간 {c2} {last_it.name} {int(round(last_it.drive_min))}분"
+        else:
+            d1 = _source_sort_distance(first_it)
+            d2 = _source_sort_distance(last_it)
+            metric = f"최단 거리 {c1} {first_it.name} {d1:.1f}km / 최장 거리 {c2} {last_it.name} {d2:.1f}km"
+        extra = f" (상위 {len(items)}개소 표기 / 전체 {total_cnt}개소)" if total_cnt > max_rows else ""
+        return f"ㆍ{region_label} 일대 {radius_km:.0f}km 반경 조사결과 {label} {metric}으로 조사됨.{extra}"
+
+    # 6열 폭 합계 = 51024 HWPUNIT (A4 180mm 본문 폭에 정확히 맞춤)
+    COL_W = [4200, 10500, 19524, 7000, 4900, 4900]
+    CENTER_COLS = {0, 3, 4, 5}
+    SUB_HEADER = f"건설공사 / {site_name}"
+
     body_parts: List[str] = []
 
-    # 1) 표지 (재료원 조사.hwp 양식)
-    approval_rows = [
-        ["구 분", "문서번호", "작성일자", "담 당", "설계부문장", "사업단장 / PM"],
-        ["시행사", "-", full_date_str, "", "", ""],
-        ["설계사", "-", full_date_str, "", "", ""],
-    ]
-    body_parts.append(make_table(approval_rows, [6500, 7500, 7500, 6800, 7000, 7200], header_rows=1, center_cols={0, 1, 2, 3, 4, 5}))
-    body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml("", char_pr=0, para_pr=1))
+    # =========================================================================
+    # Page 1: 표지 (250725토목시공_재료원 및 사토장조사.hwp 양식)
+    # =========================================================================
+    for _ in range(7):
+        body_parts.append(p_xml("", char_pr=0, para_pr=1))
     body_parts.append(p_xml(site_name, char_pr=4, para_pr=1))
     body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml("재료원 조사", char_pr=3, para_pr=1))
+    body_parts.append(p_xml("재료원 및 사토장 조사", char_pr=3, para_pr=1))
     body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml(f"기준 현장 : {site_address} (조사 반경 {radius_km:.0f}km)", char_pr=0, para_pr=1))
-    body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml("", char_pr=0, para_pr=1))
-    body_parts.append(p_xml(today_str, char_pr=4, para_pr=1))
+    body_parts.append(p_xml(ym_str, char_pr=4, para_pr=1))
+    for _ in range(4):
+        body_parts.append(p_xml("", char_pr=0, para_pr=1))
+    body_parts.append(p_xml(f"기준 현장 : {site_address} (조사 반경 {radius_km:.0f}km)", char_pr=8, para_pr=1))
 
-    # 2) 1. 골재원 현황 및 생산능력
-    body_parts.append(p_xml("1. 골재원 현황 및 생산능력", char_pr=5, para_pr=0, page_break=True))
-    body_parts.append(p_xml("", char_pr=0, para_pr=0))
+    # =========================================================================
+    # Page 2: Ⅰ. 재료원 조사 - 1. 레미콘/아스콘 업체 (1페이지 고정 맞춤)
+    # =========================================================================
+    rc_all = [s for s in sources if s.category == "레미콘"]
+    ac_all = [s for s in sources if s.category == "아스콘"]
+    rc_rows, rc_shown, rc_tot = _build_rows(rc_all, "회사명", max_rows=8)
+    ac_rows, ac_shown, ac_tot = _build_rows(ac_all, "회사명", max_rows=8)
 
-    active_cats = [c for c in REPORT_CATEGORY_ORDER if any(s.category == c for s in sources)]
-    for s in sources:
-        if s.category not in active_cats:
-            active_cats.append(s.category)
-    if not active_cats:
-        active_cats = ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
+    total_p2_rows = len(rc_rows) + len(ac_rows)
+    p2_map_h = max(8500, min(14500, 27000 - total_p2_rows * 1050))
 
-    for idx, cat in enumerate(active_cats, start=1):
-        cat_items = sorted([s for s in sources if s.category == cat], key=_source_sort_distance)
-        body_parts.append(p_xml(f"{idx}) {cat} ({len(cat_items)}개소)", char_pr=6, para_pr=0))
-        tbl_rows: List[List[str]] = [["구분", "업체명", "위치", "전화번호", "생산량 / 허가량", "운반거리(km)"]]
-        if cat_items:
-            for item in cat_items:
-                code = code_map.get(id(item), "-")
-                dist_val = f"{item.drive_km:.1f}" if item.drive_km is not None else f"{item.straight_km:.1f}(직선)"
-                cap_txt = (
-                    f"{item.permit_volume:,.0f}"
-                    if item.permit_volume is not None
-                    else (item.extra_note[:24] if item.extra_note else "-")
-                )
-                tbl_rows.append([
-                    code,
-                    item.name,
-                    item.address,
-                    item.phone or "-",
-                    cap_txt,
-                    dist_val,
-                ])
-        else:
-            tbl_rows.append(["-", "반경 내 해당 재료원 없음", "-", "-", "-", "-"])
-        body_parts.append(make_table(tbl_rows, [4500, 9000, 13000, 6200, 5300, 4500], header_rows=1, center_cols={0, 3, 4, 5}))
-        body_parts.append(p_xml("", char_pr=0, para_pr=0))
+    body_parts.append(make_banner("Ⅰ", "재료원 조사", SUB_HEADER, page_break=True))
+    body_parts.append(p_xml("1. 레미콘/아스콘 업체", char_pr=6, para_pr=0))
+    body_parts.append(make_map_placeholder("지도 (함께 다운로드한 일러스트 위치도 .ai 또는 반경 지도 이미지를 삽입하세요)", box_height=p2_map_h))
+    body_parts.append(p_xml("가. 레미콘", char_pr=9, para_pr=0))
+    body_parts.append(make_table(rc_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("나. 아스콘", char_pr=9, para_pr=0))
+    body_parts.append(make_table(ac_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("다. 검토결과", char_pr=9, para_pr=0))
+    body_parts.append(p_xml(_summary_line("레미콘", rc_shown, rc_tot, max_rows=8), char_pr=0, para_pr=0))
+    body_parts.append(p_xml(_summary_line("아스콘", ac_shown, ac_tot, max_rows=8), char_pr=0, para_pr=0))
 
-    # 3) 2. 재료원 조사 (총괄표 + 기준 현장)
-    body_parts.append(p_xml("2. 재료원 조사", char_pr=5, para_pr=0, page_break=True))
-    body_parts.append(
-        p_xml(
-            "※ 재료원 위치도는 함께 다운로드한 일러스트 위치도(.ai) 파일을 참고하여 삽입·편집하세요.",
-            char_pr=0,
-            para_pr=0,
-        )
-    )
-    body_parts.append(p_xml("", char_pr=0, para_pr=0))
+    # =========================================================================
+    # Page 3: Ⅰ. 재료원 조사 - 2. 골재 업체 (1페이지 고정 맞춤)
+    # =========================================================================
+    ag_all = [s for s in sources if s.category in ("골재", "석산골재")]
+    et_all = [s for s in sources if s.category == "순환골재"]
+    ag_rows, ag_shown, ag_tot = _build_rows(ag_all, "업체명", max_rows=8)
+    et_rows, et_shown, et_tot = _build_rows(et_all, "업체명", max_rows=8)
 
-    summary_rows: List[List[str]] = [["구분", "기호", "업체명", "운반거리(km)"]]
-    for cat in active_cats:
-        cat_items = sorted([s for s in sources if s.category == cat], key=_source_sort_distance)
-        for item in cat_items:
-            code = code_map.get(id(item), "-")
-            dist_val = f"{item.drive_km:.1f} km" if item.drive_km is not None else f"{item.straight_km:.1f} km(직선)"
-            summary_rows.append([cat, code, item.name, dist_val])
-    summary_rows.append(["기준", "현장", f"{site_name} ({site_address})", "-"])
-    body_parts.append(make_table(summary_rows, [7500, 5500, 21500, 8000], header_rows=1, center_cols={0, 1, 3}))
+    total_p3_rows = len(ag_rows) + len(et_rows)
+    p3_map_h = max(8500, min(14500, 27000 - total_p3_rows * 1050))
+
+    body_parts.append(make_banner("Ⅰ", "재료원 조사", SUB_HEADER, page_break=True))
+    body_parts.append(p_xml("2. 골재 업체", char_pr=6, para_pr=0))
+    body_parts.append(make_map_placeholder("지도 (함께 다운로드한 일러스트 위치도 .ai 또는 반경 지도 이미지를 삽입하세요)", box_height=p3_map_h))
+    body_parts.append(p_xml("가. 골재 (골재·석산골재)", char_pr=9, para_pr=0))
+    body_parts.append(make_table(ag_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("나. 순환골재", char_pr=9, para_pr=0))
+    body_parts.append(make_table(et_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("다. 검토결과", char_pr=9, para_pr=0))
+    body_parts.append(p_xml(_summary_line("골재", ag_shown, ag_tot, max_rows=8), char_pr=0, para_pr=0))
+    body_parts.append(p_xml(_summary_line("순환골재", et_shown, et_tot, max_rows=8), char_pr=0, para_pr=0))
+
+    # =========================================================================
+    # Page 4: Ⅱ. 사토장 조사 (사토장 / 토취장 / 건설폐기물, 1페이지 고정 맞춤)
+    # =========================================================================
+    sp_all = [s for s in sources if s.category == "사토장"]
+    br_all = [s for s in sources if s.category in ("토취장", "건설폐기물")]
+    sp_rows, sp_shown, sp_tot = _build_rows(sp_all, "업체명", max_rows=8)
+    br_rows, br_shown, br_tot = _build_rows(br_all, "업체명", max_rows=8)
+
+    total_p4_rows = len(sp_rows) + len(br_rows)
+    p4_map_h = max(8500, min(14500, 27000 - total_p4_rows * 1050))
+
+    body_parts.append(make_banner("Ⅱ", "사토장 조사", SUB_HEADER, page_break=True))
+    body_parts.append(p_xml("1. 사토장 및 기타 재료원 현황", char_pr=6, para_pr=0))
+    body_parts.append(make_map_placeholder("지도 (사토장·토취장·건설폐기물 위치도 삽입 영역)", box_height=p4_map_h))
+    body_parts.append(p_xml("가. 사토장", char_pr=9, para_pr=0))
+    body_parts.append(make_table(sp_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("나. 토취장 / 건설폐기물", char_pr=9, para_pr=0))
+    body_parts.append(make_table(br_rows, COL_W, header_rows=1, center_cols=CENTER_COLS, row_height=1300))
+    body_parts.append(p_xml("다. 검토결과", char_pr=9, para_pr=0))
+    body_parts.append(p_xml(_summary_line("사토장", sp_shown, sp_tot, max_rows=8), char_pr=0, para_pr=0))
+    body_parts.append(p_xml(_summary_line("토취장/건설폐기물", br_shown, br_tot, max_rows=8), char_pr=0, para_pr=0))
 
     section_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -2490,7 +2608,7 @@ def export_hwpx_report(
         '<hp:visibility hideFirstHeader="0" hideFirstFooter="0" hideFirstMasterPage="0" border="SHOW_ALL" fill="SHOW_ALL" hideFirstPageNum="0" hideFirstEmptyLine="0" showLineNumber="0"/>'
         '<hp:lineNumberShape restartType="0" countBy="0" distance="0" startNumber="0"/>'
         '<hp:pagePr landscape="WIDELY" width="59528" height="84188" gutterType="LEFT_ONLY">'
-        '<hp:margin header="4252" footer="4252" gutter="0" left="8504" right="8504" top="5668" bottom="4252"/>'
+        '<hp:margin header="1700" footer="1700" gutter="0" left="4252" right="4252" top="3400" bottom="3400"/>'
         '</hp:pagePr>'
         '<hp:footNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="-1" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="283" belowLine="567" aboveLine="850"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="EACH_COLUMN" beneathText="0"/></hp:footNotePr>'
         '<hp:endNotePr><hp:autoNumFormat type="DIGIT" userChar="" prefixChar="" suffixChar=")" supscript="0"/><hp:noteLine length="14692344" type="SOLID" width="0.12 mm" color="#000000"/><hp:noteSpacing betweenNotes="0" belowLine="567" aboveLine="850"/><hp:numbering type="CONTINUOUS" newNum="1"/><hp:placement place="END_OF_DOCUMENT" beneathText="0"/></hp:endNotePr>'
@@ -2515,13 +2633,38 @@ def export_hwpx_report(
         for lang in ("HANGUL", "LATIN", "HANJA", "JAPANESE", "OTHER", "SYMBOL", "USER")
     )
 
+    def _char_pr(cid: int, h: int, color: str = "#000000", bold: bool = False) -> str:
+        btag = "<hh:bold/>" if bold else ""
+        return (
+            f'<hh:charPr id="{cid}" height="{h}" textColor="{color}" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1">'
+            '<hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>'
+            '<hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>'
+            '<hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>'
+            '<hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>'
+            '<hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>'
+            f'{btag}</hh:charPr>'
+        )
+
+    char_prs = "".join([
+        _char_pr(0, 800, "#111111", False),   # 8pt 표 본문 / 검토결과
+        _char_pr(1, 900, "#111111", False),   # 9pt 일반 본문
+        _char_pr(2, 820, "#111111", True),    # 8.2pt 표 헤더 Bold
+        _char_pr(3, 2400, "#111111", True),   # 24pt 표지 대제목
+        _char_pr(4, 1400, "#222222", True),   # 14pt 표지 사업명 / 날짜
+        _char_pr(5, 1300, "#1F4E78", True),   # 13pt 배너 장 제목
+        _char_pr(6, 1050, "#1F4E78", True),   # 10.5pt 섹션 제목 (1. 레미콘/아스콘 업체)
+        _char_pr(7, 1500, "#FFFFFF", True),   # 15pt 배너 로마숫자 (Ⅰ, Ⅱ)
+        _char_pr(8, 800, "#555555", False),   # 8pt 보조 안내 문구
+        _char_pr(9, 900, "#222222", True),    # 9pt 소제목 (가. 레미콘, 나. 아스콘, 다. 검토결과)
+    ])
+
     header_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" version="1.4" secCnt="1">'
         '<hh:beginNum page="1" footnote="1" endnote="1" pic="1" tbl="1" equation="1"/>'
         '<hh:refList>'
         f'<hh:fontfaces itemCnt="7">{fontfaces_xml}</hh:fontfaces>'
-        '<hh:borderFills itemCnt="3">'
+        '<hh:borderFills itemCnt="5">'
         '<hh:borderFill id="1" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
         '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
         '<hh:leftBorder type="NONE" width="0.1 mm" color="#000000"/><hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>'
@@ -2530,27 +2673,33 @@ def export_hwpx_report(
         '</hh:borderFill>'
         '<hh:borderFill id="2" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
         '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
-        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>'
-        '<hh:topBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:bottomBorder type="SOLID" width="0.12 mm" color="#555555"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#666666"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#666666"/>'
+        '<hh:topBorder type="SOLID" width="0.12 mm" color="#666666"/><hh:bottomBorder type="SOLID" width="0.12 mm" color="#666666"/>'
         '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
         '</hh:borderFill>'
         '<hh:borderFill id="3" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
         '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
-        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>'
-        '<hh:topBorder type="SOLID" width="0.4 mm" color="#222222"/><hh:bottomBorder type="SOLID" width="0.25 mm" color="#222222"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#666666"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#666666"/>'
+        '<hh:topBorder type="SOLID" width="0.4 mm" color="#1F4E78"/><hh:bottomBorder type="SOLID" width="0.25 mm" color="#1F4E78"/>'
         '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
         '<hc:fillBrush><hc:winBrush faceColor="#E8EEF5" hatchColor="#999999" alpha="0"/></hc:fillBrush>'
         '</hh:borderFill>'
+        '<hh:borderFill id="4" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
+        '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#1F4E78"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#1F4E78"/>'
+        '<hh:topBorder type="SOLID" width="0.4 mm" color="#1F4E78"/><hh:bottomBorder type="SOLID" width="0.25 mm" color="#1F4E78"/>'
+        '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
+        '<hc:fillBrush><hc:winBrush faceColor="#1F4E78" hatchColor="#999999" alpha="0"/></hc:fillBrush>'
+        '</hh:borderFill>'
+        '<hh:borderFill id="5" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
+        '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#999999"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#999999"/>'
+        '<hh:topBorder type="SOLID" width="0.12 mm" color="#999999"/><hh:bottomBorder type="SOLID" width="0.12 mm" color="#999999"/>'
+        '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
+        '<hc:fillBrush><hc:winBrush faceColor="#F8FAFC" hatchColor="#999999" alpha="0"/></hc:fillBrush>'
+        '</hh:borderFill>'
         '</hh:borderFills>'
-        '<hh:charProperties itemCnt="7">'
-        '<hh:charPr id="0" height="950" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>'
-        '<hh:charPr id="1" height="1000" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>'
-        '<hh:charPr id="2" height="950" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
-        '<hh:charPr id="3" height="2400" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
-        '<hh:charPr id="4" height="1400" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
-        '<hh:charPr id="5" height="1350" textColor="#1F4E78" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
-        '<hh:charPr id="6" height="1100" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
-        '</hh:charProperties>'
+        f'<hh:charProperties itemCnt="10">{char_prs}</hh:charProperties>'
         '<hh:tabProperties itemCnt="3"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/><hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/><hh:tabPr id="2" autoTabLeft="0" autoTabRight="1"/></hh:tabProperties>'
         '<hh:numberings itemCnt="1"><hh:numbering id="1" start="0"><hh:paraHead start="1" level="1" align="LEFT" useInstWidth="1" autoIndent="1" widthAdjust="0" textOffsetType="PERCENT" textOffset="50" numFormat="DIGIT" charPrIDRef="4294967295" checkable="0">^1.</hh:paraHead></hh:numbering></hh:numberings>'
         '<hh:paraProperties itemCnt="2">'
@@ -2558,16 +2707,16 @@ def export_hwpx_report(
         '<hh:align horizontal="LEFT" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>'
         '<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>'
         '<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>'
-        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>'
-        '<hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>'
+        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="60" unit="HWPUNIT"/></hh:margin>'
+        '<hh:lineSpacing type="PERCENT" value="120" unit="HWPUNIT"/>'
         '<hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>'
         '</hh:paraPr>'
         '<hh:paraPr id="1" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">'
         '<hh:align horizontal="CENTER" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>'
         '<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>'
         '<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>'
-        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>'
-        '<hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>'
+        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="40" unit="HWPUNIT"/></hh:margin>'
+        '<hh:lineSpacing type="PERCENT" value="120" unit="HWPUNIT"/>'
         '<hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>'
         '</hh:paraPr>'
         '</hh:paraProperties>'
@@ -2608,7 +2757,7 @@ def export_hwpx_report(
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<opf:package xmlns:opf="http://www.idpf.org/2007/opf/" version="" unique-identifier="" id="">'
         '<opf:metadata>'
-        f'<opf:title>{xml_esc(site_name)} 재료원 조사</opf:title>'
+        f'<opf:title>{xml_esc(site_name)} 재료원 및 사토장 조사</opf:title>'
         '<opf:language>ko</opf:language>'
         '</opf:metadata>'
         '<opf:manifest>'
@@ -2620,7 +2769,7 @@ def export_hwpx_report(
         '</opf:package>'
     )
 
-    prv_text = f"{site_name}\n재료원 조사\n기준 현장 : {site_address} (조사 반경 {radius_km:.0f}km)\n"
+    prv_text = f"{site_name}\n재료원 및 사토장 조사\n{ym_str}\n"
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mimetype", "application/hwp+zip", compress_type=zipfile.ZIP_STORED)
