@@ -1619,7 +1619,7 @@ def _fetch_basemap_png_base64(
     canvas_w: int,
     canvas_h: int,
 ) -> Optional[str]:
-    """Web Mercator 타일(CartoDB Voyager / OSM)을 이어 붙여 배경 지도 PNG(base64)를 생성합니다."""
+    """API 키가 필요 없는 무료 지도 타일(ArcGIS World Street / OSM / ArcGIS Topo)을 이어 붙여 배경 지도 PNG(base64)를 생성합니다."""
     import base64
     from io import BytesIO
 
@@ -1648,33 +1648,42 @@ def _fetch_basemap_png_base64(
     mosaic_h = (ty_max - ty_min + 1) * tile_size
     mosaic = Image.new("RGB", (mosaic_w, mosaic_h), (244, 246, 248))
 
-    tile_urls = [
-        "https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png",
-        "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    # CartoDB(API KEY REQUIRED 워터마크)를 제거하고 무료 공개 타일 서버만 사용
+    tile_providers = [
+        ("arcgis_street", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"),
+        ("osm", "https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
+        ("arcgis_topo", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}"),
     ]
-    headers = {"User-Agent": "MaterialSourceSurveyApp/1.0 (contact@example.com)"}
-    fetched_any = False
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MaterialSurveyMap/2.1",
+        "Accept": "image/png,image/jpeg,image/*;q=0.8",
+    }
 
     session = requests.Session()
-    for tx in range(tx_min, tx_max + 1):
-        for ty in range(ty_min, ty_max + 1):
-            if ty < 0 or ty >= n:
-                continue
-            tx_wrap = tx % n
-            tile_img = None
-            for tmpl in tile_urls:
+    fetched_count = 0
+
+    for _pname, tmpl in tile_providers:
+        provider_ok = 0
+        temp_mosaic = Image.new("RGB", (mosaic_w, mosaic_h), (244, 246, 248))
+        for tx in range(tx_min, tx_max + 1):
+            for ty in range(ty_min, ty_max + 1):
+                if ty < 0 or ty >= n:
+                    continue
+                tx_wrap = tx % n
                 try:
-                    resp = session.get(tmpl.format(z=zoom, x=tx_wrap, y=ty), headers=headers, timeout=4)
-                    if resp.status_code == 200 and resp.content:
+                    resp = session.get(tmpl.format(z=zoom, x=tx_wrap, y=ty), headers=headers, timeout=5)
+                    if resp.status_code == 200 and resp.content and len(resp.content) > 800:
                         tile_img = Image.open(BytesIO(resp.content)).convert("RGB")
-                        fetched_any = True
-                        break
+                        temp_mosaic.paste(tile_img, ((tx - tx_min) * tile_size, (ty - ty_min) * tile_size))
+                        provider_ok += 1
                 except Exception:
                     continue
-            if tile_img is not None:
-                mosaic.paste(tile_img, ((tx - tx_min) * tile_size, (ty - ty_min) * tile_size))
+        if provider_ok > 0:
+            mosaic = temp_mosaic
+            fetched_count = provider_ok
+            break
 
-    if not fetched_any:
+    if fetched_count == 0:
         return None
 
     crop_x = int(round(left_px - tx_min * tile_size))
@@ -1965,6 +1974,93 @@ def _draw_pdf_symbol(c, category: str, cx: float, cy: float, size: float = 5.5) 
     c.restoreState()
 
 
+def _register_korean_pdf_font() -> str:
+    """시스템 한글 TTF 폰트(맑은 고딕/나눔고딕/NotoSansKR)를 우선 등록하고, 없으면 표준 CID 한글 폰트를 반환합니다."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    ttf_candidates = [
+        ("SurveyKoreanGothic", Path("C:/Windows/Fonts/malgun.ttf")),
+        ("SurveyKoreanGothic", Path("C:/Windows/Fonts/malgunbd.ttf")),
+        ("SurveyKoreanGothic", Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf")),
+        ("SurveyKoreanGothic", Path("/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf")),
+        ("SurveyKoreanGothic", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
+        ("SurveyKoreanGothic", Path("/System/Library/Fonts/AppleSDGothicNeo.ttc")),
+    ]
+    for fname, fpath in ttf_candidates:
+        if fpath.exists():
+            try:
+                pdfmetrics.getFont(fname)
+                return fname
+            except KeyError:
+                try:
+                    pdfmetrics.registerFont(TTFont(fname, str(fpath)))
+                    return fname
+                except Exception:
+                    continue
+
+    cid_name = "HYGothic-Medium"
+    try:
+        pdfmetrics.getFont(cid_name)
+    except KeyError:
+        pdfmetrics.registerFont(UnicodeCIDFont(cid_name))
+    return cid_name
+
+
+def _add_ocg_layers_to_pdf(pdf_path: Path, layer_names: List[Tuple[str, str]]) -> None:
+    """생성된 PDF-호환 .ai 파일에 Adobe Illustrator 레이어 패널용 OCG(Optional Content Groups)를 등록합니다."""
+    try:
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import ArrayObject, DictionaryObject, NameObject, TextStringObject
+    except ImportError:
+        return
+
+    reader = PdfReader(str(pdf_path))
+    writer = PdfWriter()
+    writer.append(reader)
+
+    page = writer.pages[0]
+    resources = page.get("/Resources")
+    if resources is None:
+        resources = DictionaryObject()
+        page[NameObject("/Resources")] = resources
+    else:
+        resources = resources.get_object()
+
+    props = resources.get("/Properties")
+    if props is None:
+        props = DictionaryObject()
+        resources[NameObject("/Properties")] = props
+    else:
+        props = props.get_object()
+
+    ocg_refs = ArrayObject()
+    for tag, display_name in layer_names:
+        ocg = DictionaryObject({
+            NameObject("/Type"): NameObject("/OCG"),
+            NameObject("/Name"): TextStringObject(display_name),
+        })
+        ocg_ref = writer._add_object(ocg)
+        props[NameObject(f"/{tag}")] = ocg_ref
+        ocg_refs.append(ocg_ref)
+
+    oc_props = DictionaryObject({
+        NameObject("/OCGs"): ocg_refs,
+        NameObject("/D"): DictionaryObject({
+            NameObject("/Name"): TextStringObject("Default"),
+            NameObject("/Order"): ocg_refs,
+            NameObject("/ON"): ocg_refs,
+        }),
+    })
+    writer._root_object[NameObject("/OCProperties")] = oc_props
+
+    tmp_path = pdf_path.with_suffix(".ai.tmp")
+    with open(tmp_path, "wb") as f:
+        writer.write(f)
+    tmp_path.replace(pdf_path)
+
+
 def export_illustrator_ai(
     sources: List[MaterialSource],
     site_name: str,
@@ -1976,30 +2072,27 @@ def export_illustrator_ai(
     fetch_basemap: bool = True,
 ) -> Path:
     """
-    Adobe Illustrator에서 바로 열리는 PDF 호환 벡터 일러스트 파일(.ai)을 생성합니다.
-    (재료원 조사.ai와 동일한 가로형 비율, 5km 점선 반경원, 도형■▲●✡◆, 기호 라벨, 좌하단 범례 포함)
+    업로드하신 '###울산함양 샘플.ai' 아트보드 크기(1536.62 x 841.89 pt)와 '재료원 조사.ai' 기호 양식을 반영한
+    Adobe Illustrator 레이어 분리형 벡터 파일(.ai)을 생성합니다.
+    - 5개 독립 레이어(OCG): 01_배경지도, 02_반경원, 03_자재별_아이콘, 04_기호_라벨, 05_현장_및_범례
+    - 무료 공개 지도 타일(ArcGIS/OSM) 빽판 자동 삽입 (API KEY 워터마크 없음)
+    - 넓은 아트보드 + 나선형 겹침 방지 알고리즘으로 다수 업체 라벨도 깔끔하게 분산 배치
     """
     import base64
     from io import BytesIO
     from reportlab.pdfgen import canvas as rl_canvas
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     from reportlab.lib.utils import ImageReader
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Adobe Illustrator 및 모든 OS에서 한글 깨짐이 없는 표준 CID 한글 고딕 폰트 등록
-    font_name = "HYGothic-Medium"
-    try:
-        pdfmetrics.getFont(font_name)
-    except KeyError:
-        pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+    kr_font = _register_korean_pdf_font()
+    code_font = "Helvetica-Bold"
 
-    # 재료원 조사.ai(509.67 x 306.14pt) 비율과 동일한 고해상도 가로 캔버스
-    W_PT, H_PT = 841.89, 505.70
+    # ###울산함양 샘플.ai 실제 아트보드 크기 (1536.62 x 841.89 pt) 일치
+    W_PT, H_PT = 1536.62, 841.89
     CX, CY = W_PT / 2.0, H_PT / 2.0
-    MAP_PX_W, MAP_PX_H = 1200, 720
+    MAP_PX_W, MAP_PX_H = 1920, 1052
     scale_x = W_PT / MAP_PX_W
     scale_y = H_PT / MAP_PX_H
 
@@ -2009,7 +2102,7 @@ def export_illustrator_ai(
     zoom = 10
     for z_cand in range(14, 6, -1):
         m_per_px_cand = 156543.03392 * cos_lat / (2 ** z_cand)
-        if (r_km * 1000.0 / m_per_px_cand) <= 325.0:
+        if (r_km * 1000.0 / m_per_px_cand) <= 440.0:
             zoom = z_cand
             break
 
@@ -2038,9 +2131,10 @@ def export_illustrator_ai(
     c.setTitle(f"{site_name} 재료원 조사 위치도")
     c.setAuthor("건설공사 재료원 기초조사 자동화")
 
-    # 1. 배경 지도
+    # Layer 1: 01_배경지도
+    c._code.append("/OC /L1 BDC")
     c.saveState()
-    c.setFillColorRGB(0.94, 0.93, 0.90)
+    c.setFillColorRGB(0.95, 0.94, 0.92)
     c.rect(0, 0, W_PT, H_PT, stroke=0, fill=1)
     if basemap_b64:
         try:
@@ -2049,9 +2143,11 @@ def export_illustrator_ai(
         except Exception:
             pass
     c.restoreState()
+    c._code.append("EMC")
 
-    # 2. 반경원 (이중 점선 + 우하단 32도 거리 알약 라벨)
-    step_val = 5.0 if r_km <= 25.0 else 10.0
+    # Layer 2: 02_반경원
+    c._code.append("/OC /L2 BDC")
+    step_val = 5.0 if r_km <= 20.0 else 10.0
     ring_steps: List[float] = []
     cur_r = step_val
     while cur_r < r_km - 1e-6:
@@ -2059,129 +2155,155 @@ def export_illustrator_ai(
         cur_r += step_val
     ring_steps.append(r_km)
 
+    placed_boxes: List[Tuple[float, float, float, float]] = []
     diag_ang = math.radians(-32.0)
     for rk in ring_steps:
         rp = (rk * 1000.0 / m_per_px) * scale_x
         c.saveState()
         c.setStrokeColorRGB(1.0, 1.0, 1.0)
-        c.setLineWidth(2.4)
+        c.setLineWidth(3.2)
         c.circle(CX, CY, rp, stroke=1, fill=0)
-        c.setStrokeColorRGB(0.20, 0.20, 0.20)
-        c.setLineWidth(1.3)
-        c.setDash(5, 3.5)
+        c.setStrokeColorRGB(0.18, 0.18, 0.18)
+        c.setLineWidth(1.6)
+        c.setDash(7, 4.5)
         c.circle(CX, CY, rp, stroke=1, fill=0)
         c.restoreState()
 
         lx = CX + rp * math.cos(diag_ang)
         ly = CY + rp * math.sin(diag_ang)
-        if 24 <= lx <= W_PT - 32 and 16 <= ly <= H_PT - 16:
-            pill_w = 32.0 if rk < 10 else 36.0
-            pill_h = 14.0
+        if 30 <= lx <= W_PT - 40 and 20 <= ly <= H_PT - 20:
+            pill_w = 46.0 if rk < 10 else 52.0
+            pill_h = 20.0
+            placed_boxes.append((lx - pill_w / 2.0, ly - pill_h / 2.0, lx + pill_w / 2.0, ly + pill_h / 2.0))
             c.saveState()
-            c.setFillColorRGB(0.43, 0.43, 0.43)
+            c.setFillColorRGB(0.40, 0.40, 0.40)
             c.setStrokeColorRGB(1.0, 1.0, 1.0)
-            c.setLineWidth(0.9)
-            c.roundRect(lx - pill_w / 2.0, ly - pill_h / 2.0, pill_w, pill_h, 7.0, stroke=1, fill=1)
+            c.setLineWidth(1.2)
+            c.roundRect(lx - pill_w / 2.0, ly - pill_h / 2.0, pill_w, pill_h, 10.0, stroke=1, fill=1)
             c.setFillColorRGB(1.0, 1.0, 1.0)
-            c.setFont(font_name, 8.2)
-            c.drawCentredString(lx, ly - 2.8, f"{rk:.0f}km")
+            c.setFont(code_font, 11.0)
+            c.drawCentredString(lx, ly - 3.8, f"{rk:.0f}km")
             c.restoreState()
+    c._code.append("EMC")
 
-    # 3. 자재별 기하 도형 아이콘
+    # 좌표 매핑
     by_cat: Dict[str, List[Tuple[MaterialSource, str, float, float]]] = {}
     for s in sorted(sources, key=_source_sort_distance):
         px, py = to_pdf_pt(s.lat, s.lng)
-        if 12 <= px <= W_PT - 12 and 12 <= py <= H_PT - 12:
+        if 20 <= px <= W_PT - 20 and 20 <= py <= H_PT - 20:
             by_cat.setdefault(s.category, []).append((s, code_map.get(id(s), ""), px, py))
+            placed_boxes.append((px - 8.5, py - 8.5, px + 8.5, py + 8.5))
 
     ordered_cats = [cat for cat in REPORT_CATEGORY_ORDER if cat in by_cat] + [
         cat for cat in by_cat.keys() if cat not in REPORT_CATEGORY_ORDER
     ]
+
+    # 범례 영역도 라벨 배치 금지 구역에 미리 등록
+    legend_cats = ordered_cats if ordered_cats else ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
+    leg_w = 152.0
+    leg_hdr_h = 28.0
+    leg_row_h = 26.0
+    leg_h = leg_hdr_h + len(legend_cats) * leg_row_h + 8.0
+    leg_x = 24.0
+    leg_y = 24.0
+    placed_boxes.append((leg_x - 8, leg_y - 8, leg_x + leg_w + 8, leg_y + leg_h + 8))
+    placed_boxes.append((CX - 16, CY - 16, CX + 16, CY + 16))
+
+    # Layer 3: 03_자재별_아이콘
+    c._code.append("/OC /L3 BDC")
     for cat in ordered_cats:
         for s, code, px, py in by_cat[cat]:
-            _draw_pdf_symbol(c, cat, px, py, size=5.4)
+            _draw_pdf_symbol(c, cat, px, py, size=7.2)
+    c._code.append("EMC")
 
-    # 4. 기호 라벨 박스 (RC-1, AC-1, S-1, Q-1, ET-1...) + 지시선
-    placed_boxes: List[Tuple[float, float, float, float]] = []
-    candidate_offsets = [
-        (12, 10), (12, -14), (-44, 10), (-44, -14),
-        (16, 22), (-48, 22), (16, -26), (-48, -26),
-        (0, 24), (0, -24), (24, 0), (-54, 0),
-    ]
+    # Layer 4: 04_기호_라벨 (나선형 겹침 방지 배치)
+    c._code.append("/OC /L4 BDC")
+    spiral_offsets: List[Tuple[float, float]] = []
+    for dist in (22.0, 38.0, 56.0, 76.0, 98.0, 122.0):
+        for deg in (25, -25, 155, -155, 60, -60, 120, -120, 0, 180, 90, -90):
+            rad = math.radians(deg)
+            spiral_offsets.append((dist * math.cos(rad), dist * math.sin(rad)))
+
     for cat in ordered_cats:
         for s, code, px, py in by_cat[cat]:
             if not code:
                 continue
-            bw = max(28.0, len(code) * 5.6 + 9.0)
-            bh = 13.0
-            chosen_x, chosen_y = px + 12.0, py + 4.0
-            for ox, oy in candidate_offsets:
-                bx = max(6.0, min(W_PT - bw - 6.0, px + ox))
-                by = max(6.0, min(H_PT - bh - 6.0, py + oy - bh / 2.0))
+            bw = max(42.0, len(code) * 7.2 + 12.0)
+            bh = 18.0
+            chosen_x, chosen_y = px + 18.0, py + 8.0
+            for ox, oy in spiral_offsets:
+                bx = max(12.0, min(W_PT - bw - 12.0, px + ox - (0.0 if ox >= 0 else bw)))
+                by = max(12.0, min(H_PT - bh - 12.0, py + oy - bh / 2.0))
                 overlap = False
                 for pb in placed_boxes:
-                    if not (bx + bw + 1.5 < pb[0] or bx > pb[2] + 1.5 or by + bh + 1.5 < pb[1] or by > pb[3] + 1.5):
+                    if not (bx + bw + 3.0 < pb[0] or bx > pb[2] + 3.0 or by + bh + 3.0 < pb[1] or by > pb[3] + 3.0):
                         overlap = True
                         break
                 if not overlap:
                     chosen_x, chosen_y = bx, by
                     break
             placed_boxes.append((chosen_x, chosen_y, chosen_x + bw, chosen_y + bh))
-            lx_end = chosen_x if chosen_x > px else (chosen_x + bw)
+            lx_end = chosen_x if (chosen_x + bw / 2.0) >= px else (chosen_x + bw)
             ly_end = chosen_y + bh / 2.0
 
             c.saveState()
-            c.setStrokeColorRGB(0.28, 0.28, 0.28)
-            c.setLineWidth(0.75)
+            c.setStrokeColorRGB(0.25, 0.25, 0.25)
+            c.setLineWidth(1.0)
             c.line(px, py, lx_end, ly_end)
             c.setFillColorRGB(1.0, 1.0, 1.0)
-            c.setStrokeColorRGB(0.33, 0.33, 0.33)
-            c.setLineWidth(0.85)
-            c.roundRect(chosen_x, chosen_y, bw, bh, 2.8, stroke=1, fill=1)
-            c.setFillColorRGB(0.12, 0.12, 0.12)
-            c.setFont(font_name, 7.6)
-            c.drawCentredString(chosen_x + bw / 2.0, chosen_y + 3.6, code)
+            c.setStrokeColorRGB(0.30, 0.30, 0.30)
+            c.setLineWidth(1.1)
+            c.roundRect(chosen_x, chosen_y, bw, bh, 4.0, stroke=1, fill=1)
+            c.setFillColorRGB(0.10, 0.10, 0.10)
+            c.setFont(code_font, 10.0)
+            c.drawCentredString(chosen_x + bw / 2.0, chosen_y + 5.2, code)
             c.restoreState()
+    c._code.append("EMC")
 
-    # 5. 현장 위치 마커 + 좌하단 범례 박스
+    # Layer 5: 05_현장_및_범례
+    c._code.append("/OC /L5 BDC")
     c.saveState()
     c.setFillColorRGB(0.86, 0.15, 0.15)
     c.setStrokeColorRGB(0.86, 0.15, 0.15)
-    c.setLineWidth(1.4)
-    c.circle(CX, CY, 8.5, stroke=1, fill=0)
+    c.setLineWidth(2.0)
+    c.circle(CX, CY, 12.0, stroke=1, fill=0)
     c.setStrokeColorRGB(1.0, 1.0, 1.0)
-    c.setLineWidth(1.2)
-    c.circle(CX, CY, 4.0, stroke=1, fill=1)
+    c.setLineWidth(1.6)
+    c.circle(CX, CY, 5.5, stroke=1, fill=1)
     c.restoreState()
-
-    legend_cats = ordered_cats if ordered_cats else ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
-    leg_w = 98.0
-    leg_hdr_h = 19.0
-    leg_row_h = 17.5
-    leg_h = leg_hdr_h + len(legend_cats) * leg_row_h + 5.0
-    leg_x = 14.0
-    leg_y = 14.0
 
     c.saveState()
     c.setFillColorRGB(1.0, 1.0, 1.0)
-    c.setStrokeColorRGB(0.33, 0.33, 0.33)
-    c.setLineWidth(0.9)
+    c.setStrokeColorRGB(0.30, 0.30, 0.30)
+    c.setLineWidth(1.2)
     c.rect(leg_x, leg_y, leg_w, leg_h, stroke=1, fill=1)
-    c.setFillColorRGB(0.43, 0.43, 0.43)
+    c.setFillColorRGB(0.42, 0.42, 0.42)
     c.rect(leg_x, leg_y + leg_h - leg_hdr_h, leg_w, leg_hdr_h, stroke=0, fill=1)
     c.setFillColorRGB(1.0, 1.0, 1.0)
-    c.setFont(font_name, 9.2)
-    c.drawCentredString(leg_x + leg_w / 2.0, leg_y + leg_h - 13.0, "범  례")
+    c.setFont(kr_font, 13.0)
+    c.drawCentredString(leg_x + leg_w / 2.0, leg_y + leg_h - 19.0, "범  례")
     for idx, cat in enumerate(legend_cats):
-        ry = leg_y + leg_h - leg_hdr_h - 2.5 - (idx + 0.5) * leg_row_h
-        _draw_pdf_symbol(c, cat, leg_x + 16.0, ry, size=4.4)
+        ry = leg_y + leg_h - leg_hdr_h - 4.0 - (idx + 0.5) * leg_row_h
+        _draw_pdf_symbol(c, cat, leg_x + 24.0, ry, size=6.2)
         c.setFillColorRGB(0.12, 0.12, 0.12)
-        c.setFont(font_name, 8.4)
-        c.drawString(leg_x + 30.0, ry - 3.0, cat)
+        c.setFont(kr_font, 12.0)
+        c.drawString(leg_x + 46.0, ry - 4.2, cat)
     c.restoreState()
+    c._code.append("EMC")
 
     c.showPage()
     c.save()
+
+    _add_ocg_layers_to_pdf(
+        out_path,
+        [
+            ("L1", "01_배경지도"),
+            ("L2", "02_반경원"),
+            ("L3", "03_자재별_아이콘"),
+            ("L4", "04_기호_라벨"),
+            ("L5", "05_현장_및_범례"),
+        ],
+    )
     return out_path
 
 
