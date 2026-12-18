@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import re
 import tempfile
 import time
@@ -29,6 +30,8 @@ from material_source_survey import (
     deduplicate_sources,
     evaluate_feasibility,
     export_excel,
+    export_illustrator_svg,
+    export_hwpx_report,
     export_radius_map,
     fetch_krmc_remicon_sources,
     haversine_km,
@@ -50,12 +53,30 @@ st.set_page_config(
 )
 
 
+def _get_exe_user_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _get_bundle_dir() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent
+
+
 def get_secret(key: str, default: str = "") -> str:
     try:
         if key in st.secrets:
             return str(st.secrets[key]).strip()
     except Exception:
         pass
+    if key == "KAKAO_REST_API_KEY":
+        key_file = _get_exe_user_dir() / "kakao_api_key.txt"
+        if key_file.exists():
+            val = key_file.read_text(encoding="utf-8-sig").strip()
+            if val:
+                return val
     return os.getenv(key, default).strip()
 
 
@@ -109,12 +130,17 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
 
 
 def find_bundled_db_file(stem: str) -> Path | None:
-    """GitHub 저장소(앱과 같은 폴더)에 올려둔 내장 DB 파일(.xlsx/.csv/.xls)을 자동 탐색합니다."""
-    app_dir = Path(__file__).resolve().parent
-    for ext in (".xlsx", ".csv", ".xls"):
-        candidate = app_dir / f"{stem}{ext}"
-        if candidate.exists():
-            return candidate
+    """실행 파일(.exe) 옆 폴더 및 내장 리소스 폴더에서 DB 파일(.xlsx/.csv/.xls)을 자동 탐색합니다."""
+    search_dirs = [_get_exe_user_dir(), _get_bundle_dir()]
+    seen_dirs = []
+    for d in search_dirs:
+        if d not in seen_dirs:
+            seen_dirs.append(d)
+    for base_dir in seen_dirs:
+        for ext in (".xlsx", ".csv", ".xls"):
+            candidate = base_dir / f"{stem}{ext}"
+            if candidate.exists():
+                return candidate
     return None
 
 
@@ -126,7 +152,7 @@ def save_uploaded_to_temp(uploaded_file) -> Path:
 
 
 
-SAVED_PROJECTS_PATH = Path(__file__).resolve().parent / "saved_projects.json"
+SAVED_PROJECTS_PATH = _get_exe_user_dir() / "saved_projects.json"
 
 
 def _load_saved_projects() -> List[Dict]:
@@ -158,20 +184,26 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
     safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", proj.get("project_name") or site_name)
     excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
     map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
+    svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
+    hwpx_filename = f"{safe_site}_재료원조사보고서_{int(radius_km)}km.hwpx"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         excel_path = Path(tmpdir) / excel_filename
         map_path = Path(tmpdir) / map_filename
+        svg_path = Path(tmpdir) / svg_filename
+        hwpx_path = Path(tmpdir) / hwpx_filename
         export_excel(sources, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
         export_radius_map(sources, site_name, site_address, site_lat, site_lng, radius_km, map_path)
+        export_illustrator_svg(sources, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
+        export_hwpx_report(sources, site_name, site_address, site_lat, site_lng, radius_km, hwpx_path)
         excel_bytes = excel_path.read_bytes()
         map_html = map_path.read_text(encoding="utf-8")
+        svg_text = svg_path.read_text(encoding="utf-8")
+        hwpx_bytes = hwpx_path.read_bytes()
 
     return {
         "site_name": site_name,
         "site_address": site_address,
-        "site_lat": site_lat,
-        "site_lng": site_lng,
         "site_lat": site_lat,
         "site_lng": site_lng,
         "radius_km": radius_km,
@@ -181,6 +213,10 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
         "excel_filename": excel_filename,
         "map_html": map_html,
         "map_filename": map_filename,
+        "svg_text": svg_text,
+        "svg_filename": svg_filename,
+        "hwpx_bytes": hwpx_bytes,
+        "hwpx_filename": hwpx_filename,
         "loaded_from_project": proj.get("project_name", ""),
         "filter_mode": "strict",
         "public_csv_only": False,
@@ -413,21 +449,31 @@ def run_survey_pipeline(
         safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", site_name)
         excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
         map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
+        svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
+        hwpx_filename = f"{safe_site}_재료원조사보고서_{int(radius_km)}km.hwpx"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             excel_path = Path(tmpdir) / excel_filename
             map_path = Path(tmpdir) / map_filename
+            svg_path = Path(tmpdir) / svg_filename
+            hwpx_path = Path(tmpdir) / hwpx_filename
             export_excel(merged, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
             export_radius_map(merged, site_name, site_address, site_lat, site_lng, radius_km, map_path)
+            export_illustrator_svg(merged, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
+            export_hwpx_report(merged, site_name, site_address, site_lat, site_lng, radius_km, hwpx_path)
 
             excel_bytes = excel_path.read_bytes()
             map_html = map_path.read_text(encoding="utf-8")
+            svg_text = svg_path.read_text(encoding="utf-8")
+            hwpx_bytes = hwpx_path.read_bytes()
 
         status.update(label="재료원 기초조사가 완료되었습니다!", state="complete", expanded=False)
 
     return {
         "site_name": site_name,
         "site_address": site_address,
+        "site_lat": site_lat,
+        "site_lng": site_lng,
         "radius_km": radius_km,
         "selected_categories": selected_categories,
         "sources": merged,
@@ -445,6 +491,10 @@ def run_survey_pipeline(
         "excel_filename": excel_filename,
         "map_html": map_html,
         "map_filename": map_filename,
+        "svg_text": svg_text,
+        "svg_filename": svg_filename,
+        "hwpx_bytes": hwpx_bytes,
+        "hwpx_filename": hwpx_filename,
     }
 
 
@@ -661,10 +711,10 @@ with main_tab_survey:
             for col, (label, val, delta) in zip(row_cols, row_items):
                 col.metric(label, val, delta)
 
-        dl_col1, dl_col2 = st.columns(2)
+        dl_col1, dl_col2, dl_col3, dl_col4 = st.columns(4)
         with dl_col1:
             st.download_button(
-                label="📊 엑셀 조사표 다운로드 (.xlsx)",
+                label="📊 엑셀 조사표 (.xlsx)",
                 data=result["excel_bytes"],
                 file_name=result["excel_filename"],
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -672,7 +722,23 @@ with main_tab_survey:
             )
         with dl_col2:
             st.download_button(
-                label="🗺️ 반경 지도 다운로드 (.html)",
+                label="📝 한글 보고서 (.hwpx)",
+                data=result.get("hwpx_bytes", b""),
+                file_name=result.get("hwpx_filename", "재료원조사보고서.hwpx"),
+                mime="application/hwp+zip",
+                use_container_width=True,
+            )
+        with dl_col3:
+            st.download_button(
+                label="🎨 일러스트 위치도 (.svg)",
+                data=result.get("svg_text", "").encode("utf-8"),
+                file_name=result.get("svg_filename", "재료원_일러스트위치도.svg"),
+                mime="image/svg+xml",
+                use_container_width=True,
+            )
+        with dl_col4:
+            st.download_button(
+                label="🗺️ 반경 지도 (.html)",
                 data=result["map_html"].encode("utf-8"),
                 file_name=result["map_filename"],
                 mime="text/html",
