@@ -30,6 +30,7 @@ from material_source_survey import (
     deduplicate_sources,
     evaluate_feasibility,
     export_excel,
+    export_illustrator_ai,
     export_illustrator_svg,
     export_hwpx_report,
     export_radius_map,
@@ -184,21 +185,21 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
     safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", proj.get("project_name") or site_name)
     excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
     map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
-    svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
+    ai_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.ai"
     hwpx_filename = f"{safe_site}_재료원조사보고서_{int(radius_km)}km.hwpx"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         excel_path = Path(tmpdir) / excel_filename
         map_path = Path(tmpdir) / map_filename
-        svg_path = Path(tmpdir) / svg_filename
+        ai_path = Path(tmpdir) / ai_filename
         hwpx_path = Path(tmpdir) / hwpx_filename
         export_excel(sources, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
         export_radius_map(sources, site_name, site_address, site_lat, site_lng, radius_km, map_path)
-        export_illustrator_svg(sources, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
+        export_illustrator_ai(sources, site_name, site_address, site_lat, site_lng, radius_km, ai_path)
         export_hwpx_report(sources, site_name, site_address, site_lat, site_lng, radius_km, hwpx_path)
         excel_bytes = excel_path.read_bytes()
         map_html = map_path.read_text(encoding="utf-8")
-        svg_text = svg_path.read_text(encoding="utf-8")
+        ai_bytes = ai_path.read_bytes()
         hwpx_bytes = hwpx_path.read_bytes()
 
     return {
@@ -213,8 +214,8 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
         "excel_filename": excel_filename,
         "map_html": map_html,
         "map_filename": map_filename,
-        "svg_text": svg_text,
-        "svg_filename": svg_filename,
+        "ai_bytes": ai_bytes,
+        "ai_filename": ai_filename,
         "hwpx_bytes": hwpx_bytes,
         "hwpx_filename": hwpx_filename,
         "loaded_from_project": proj.get("project_name", ""),
@@ -449,22 +450,22 @@ def run_survey_pipeline(
         safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", site_name)
         excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
         map_filename = f"{safe_site}_재료원반경지도_{int(radius_km)}km.html"
-        svg_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.svg"
+        ai_filename = f"{safe_site}_일러스트위치도_{int(radius_km)}km.ai"
         hwpx_filename = f"{safe_site}_재료원조사보고서_{int(radius_km)}km.hwpx"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             excel_path = Path(tmpdir) / excel_filename
             map_path = Path(tmpdir) / map_filename
-            svg_path = Path(tmpdir) / svg_filename
+            ai_path = Path(tmpdir) / ai_filename
             hwpx_path = Path(tmpdir) / hwpx_filename
             export_excel(merged, site_name, site_address, site_lat, site_lng, radius_km, excel_path)
             export_radius_map(merged, site_name, site_address, site_lat, site_lng, radius_km, map_path)
-            export_illustrator_svg(merged, site_name, site_address, site_lat, site_lng, radius_km, svg_path)
+            export_illustrator_ai(merged, site_name, site_address, site_lat, site_lng, radius_km, ai_path)
             export_hwpx_report(merged, site_name, site_address, site_lat, site_lng, radius_km, hwpx_path)
 
             excel_bytes = excel_path.read_bytes()
             map_html = map_path.read_text(encoding="utf-8")
-            svg_text = svg_path.read_text(encoding="utf-8")
+            ai_bytes = ai_path.read_bytes()
             hwpx_bytes = hwpx_path.read_bytes()
 
         status.update(label="재료원 기초조사가 완료되었습니다!", state="complete", expanded=False)
@@ -491,8 +492,8 @@ def run_survey_pipeline(
         "excel_filename": excel_filename,
         "map_html": map_html,
         "map_filename": map_filename,
-        "svg_text": svg_text,
-        "svg_filename": svg_filename,
+        "ai_bytes": ai_bytes,
+        "ai_filename": ai_filename,
         "hwpx_bytes": hwpx_bytes,
         "hwpx_filename": hwpx_filename,
     }
@@ -730,10 +731,10 @@ with main_tab_survey:
             )
         with dl_col3:
             st.download_button(
-                label="🎨 일러스트 위치도 (.svg)",
-                data=result.get("svg_text", "").encode("utf-8"),
-                file_name=result.get("svg_filename", "재료원_일러스트위치도.svg"),
-                mime="image/svg+xml",
+                label="🎨 일러스트 위치도 (.ai)",
+                data=result.get("ai_bytes", b""),
+                file_name=result.get("ai_filename", "재료원_일러스트위치도.ai"),
+                mime="application/postscript",
                 use_container_width=True,
             )
         with dl_col4:
@@ -744,6 +745,8 @@ with main_tab_survey:
                 mime="text/html",
                 use_container_width=True,
             )
+
+        st.caption("💡 한글 보고서(.hwpx)는 파일 확장자를 .hwp로 직접 바꾸지 마시고, 한글에서 바로 더블클릭해 여신 뒤 필요할 때만 [파일 → 다른 이름으로 저장 → HWP]로 저장하세요.")
 
         st.subheader(f"반경 지도 미리보기 ({result['site_name']} · 반경 {result['radius_km']:.0f}km)")
         components.html(result["map_html"], height=560, scrolling=False)

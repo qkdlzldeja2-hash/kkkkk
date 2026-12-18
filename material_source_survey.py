@@ -1927,6 +1927,264 @@ def export_illustrator_svg(
     return out_path
 
 
+def _draw_pdf_symbol(c, category: str, cx: float, cy: float, size: float = 5.5) -> None:
+    """재료원 조사.ai 양식에 맞춘 자재별 기하 도형(■/▲/●/✡/◆ 등)을 벡터 패스로 그립니다."""
+    c.saveState()
+    c.setFillColorRGB(0.33, 0.33, 0.33)
+    c.setStrokeColorRGB(1.0, 1.0, 1.0)
+    c.setLineWidth(1.2)
+    c.setLineJoin(1)
+    s = size
+    if category == "레미콘":
+        c.rect(cx - s, cy - s, s * 2, s * 2, stroke=1, fill=1)
+    elif category == "석산골재":
+        c.circle(cx, cy, s, stroke=1, fill=1)
+    else:
+        p = c.beginPath()
+        if category == "아스콘":
+            pts = [(cx, cy + s * 1.15), (cx - s * 1.1, cy - s * 0.95), (cx + s * 1.1, cy - s * 0.95)]
+        elif category == "골재":
+            pts = []
+            for i in range(12):
+                ang = math.radians(90 + i * 30)
+                rr = s * 1.25 if i % 2 == 0 else s * 0.58
+                pts.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+        elif category == "순환골재":
+            pts = [(cx, cy + s * 1.2), (cx + s * 1.2, cy), (cx, cy - s * 1.2), (cx - s * 1.2, cy)]
+        elif category == "건설폐기물":
+            pts = [(cx - s * 1.1, cy + s * 0.9), (cx + s * 1.1, cy + s * 0.9), (cx, cy - s * 1.15)]
+        elif category == "사토장":
+            pts = [(cx + s * 1.15 * math.cos(math.radians(90 + i * 72)), cy + s * 1.15 * math.sin(math.radians(90 + i * 72))) for i in range(5)]
+        else:
+            pts = [(cx + s * 1.15 * math.cos(math.radians(90 + i * 60)), cy + s * 1.15 * math.sin(math.radians(90 + i * 60))) for i in range(6)]
+        p.moveTo(pts[0][0], pts[0][1])
+        for x, y in pts[1:]:
+            p.lineTo(x, y)
+        p.close()
+        c.drawPath(p, stroke=1, fill=1)
+    c.restoreState()
+
+
+def export_illustrator_ai(
+    sources: List[MaterialSource],
+    site_name: str,
+    site_address: str,
+    site_lat: float,
+    site_lng: float,
+    radius_km: float,
+    out_path: str | Path,
+    fetch_basemap: bool = True,
+) -> Path:
+    """
+    Adobe Illustrator에서 바로 열리는 PDF 호환 벡터 일러스트 파일(.ai)을 생성합니다.
+    (재료원 조사.ai와 동일한 가로형 비율, 5km 점선 반경원, 도형■▲●✡◆, 기호 라벨, 좌하단 범례 포함)
+    """
+    import base64
+    from io import BytesIO
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.lib.utils import ImageReader
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Adobe Illustrator 및 모든 OS에서 한글 깨짐이 없는 표준 CID 한글 고딕 폰트 등록
+    font_name = "HYGothic-Medium"
+    try:
+        pdfmetrics.getFont(font_name)
+    except KeyError:
+        pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+
+    # 재료원 조사.ai(509.67 x 306.14pt) 비율과 동일한 고해상도 가로 캔버스
+    W_PT, H_PT = 841.89, 505.70
+    CX, CY = W_PT / 2.0, H_PT / 2.0
+    MAP_PX_W, MAP_PX_H = 1200, 720
+    scale_x = W_PT / MAP_PX_W
+    scale_y = H_PT / MAP_PX_H
+
+    r_km = max(float(radius_km), 5.0)
+    cos_lat = math.cos(math.radians(site_lat))
+
+    zoom = 10
+    for z_cand in range(14, 6, -1):
+        m_per_px_cand = 156543.03392 * cos_lat / (2 ** z_cand)
+        if (r_km * 1000.0 / m_per_px_cand) <= 325.0:
+            zoom = z_cand
+            break
+
+    m_per_px = 156543.03392 * cos_lat / (2 ** zoom)
+    n = 2 ** zoom
+    tile_size = 256.0
+
+    def world_xy(lat: float, lng: float) -> Tuple[float, float]:
+        wx = (lng + 180.0) / 360.0 * n * tile_size
+        lr = math.radians(lat)
+        wy = (1.0 - math.log(math.tan(lr) + 1.0 / math.cos(lr)) / math.pi) / 2.0 * n * tile_size
+        return wx, wy
+
+    site_wx, site_wy = world_xy(site_lat, site_lng)
+
+    def to_pdf_pt(lat: float, lng: float) -> Tuple[float, float]:
+        wx, wy = world_xy(lat, lng)
+        px = MAP_PX_W / 2.0 + (wx - site_wx)
+        py = MAP_PX_H / 2.0 + (wy - site_wy)
+        return px * scale_x, H_PT - (py * scale_y)
+
+    code_map = assign_material_codes(sources)
+    basemap_b64 = _fetch_basemap_png_base64(site_lat, site_lng, zoom, MAP_PX_W, MAP_PX_H) if fetch_basemap else None
+
+    c = rl_canvas.Canvas(str(out_path), pagesize=(W_PT, H_PT))
+    c.setTitle(f"{site_name} 재료원 조사 위치도")
+    c.setAuthor("건설공사 재료원 기초조사 자동화")
+
+    # 1. 배경 지도
+    c.saveState()
+    c.setFillColorRGB(0.94, 0.93, 0.90)
+    c.rect(0, 0, W_PT, H_PT, stroke=0, fill=1)
+    if basemap_b64:
+        try:
+            img_bytes = base64.b64decode(basemap_b64)
+            c.drawImage(ImageReader(BytesIO(img_bytes)), 0, 0, width=W_PT, height=H_PT)
+        except Exception:
+            pass
+    c.restoreState()
+
+    # 2. 반경원 (이중 점선 + 우하단 32도 거리 알약 라벨)
+    step_val = 5.0 if r_km <= 25.0 else 10.0
+    ring_steps: List[float] = []
+    cur_r = step_val
+    while cur_r < r_km - 1e-6:
+        ring_steps.append(cur_r)
+        cur_r += step_val
+    ring_steps.append(r_km)
+
+    diag_ang = math.radians(-32.0)
+    for rk in ring_steps:
+        rp = (rk * 1000.0 / m_per_px) * scale_x
+        c.saveState()
+        c.setStrokeColorRGB(1.0, 1.0, 1.0)
+        c.setLineWidth(2.4)
+        c.circle(CX, CY, rp, stroke=1, fill=0)
+        c.setStrokeColorRGB(0.20, 0.20, 0.20)
+        c.setLineWidth(1.3)
+        c.setDash(5, 3.5)
+        c.circle(CX, CY, rp, stroke=1, fill=0)
+        c.restoreState()
+
+        lx = CX + rp * math.cos(diag_ang)
+        ly = CY + rp * math.sin(diag_ang)
+        if 24 <= lx <= W_PT - 32 and 16 <= ly <= H_PT - 16:
+            pill_w = 32.0 if rk < 10 else 36.0
+            pill_h = 14.0
+            c.saveState()
+            c.setFillColorRGB(0.43, 0.43, 0.43)
+            c.setStrokeColorRGB(1.0, 1.0, 1.0)
+            c.setLineWidth(0.9)
+            c.roundRect(lx - pill_w / 2.0, ly - pill_h / 2.0, pill_w, pill_h, 7.0, stroke=1, fill=1)
+            c.setFillColorRGB(1.0, 1.0, 1.0)
+            c.setFont(font_name, 8.2)
+            c.drawCentredString(lx, ly - 2.8, f"{rk:.0f}km")
+            c.restoreState()
+
+    # 3. 자재별 기하 도형 아이콘
+    by_cat: Dict[str, List[Tuple[MaterialSource, str, float, float]]] = {}
+    for s in sorted(sources, key=_source_sort_distance):
+        px, py = to_pdf_pt(s.lat, s.lng)
+        if 12 <= px <= W_PT - 12 and 12 <= py <= H_PT - 12:
+            by_cat.setdefault(s.category, []).append((s, code_map.get(id(s), ""), px, py))
+
+    ordered_cats = [cat for cat in REPORT_CATEGORY_ORDER if cat in by_cat] + [
+        cat for cat in by_cat.keys() if cat not in REPORT_CATEGORY_ORDER
+    ]
+    for cat in ordered_cats:
+        for s, code, px, py in by_cat[cat]:
+            _draw_pdf_symbol(c, cat, px, py, size=5.4)
+
+    # 4. 기호 라벨 박스 (RC-1, AC-1, S-1, Q-1, ET-1...) + 지시선
+    placed_boxes: List[Tuple[float, float, float, float]] = []
+    candidate_offsets = [
+        (12, 10), (12, -14), (-44, 10), (-44, -14),
+        (16, 22), (-48, 22), (16, -26), (-48, -26),
+        (0, 24), (0, -24), (24, 0), (-54, 0),
+    ]
+    for cat in ordered_cats:
+        for s, code, px, py in by_cat[cat]:
+            if not code:
+                continue
+            bw = max(28.0, len(code) * 5.6 + 9.0)
+            bh = 13.0
+            chosen_x, chosen_y = px + 12.0, py + 4.0
+            for ox, oy in candidate_offsets:
+                bx = max(6.0, min(W_PT - bw - 6.0, px + ox))
+                by = max(6.0, min(H_PT - bh - 6.0, py + oy - bh / 2.0))
+                overlap = False
+                for pb in placed_boxes:
+                    if not (bx + bw + 1.5 < pb[0] or bx > pb[2] + 1.5 or by + bh + 1.5 < pb[1] or by > pb[3] + 1.5):
+                        overlap = True
+                        break
+                if not overlap:
+                    chosen_x, chosen_y = bx, by
+                    break
+            placed_boxes.append((chosen_x, chosen_y, chosen_x + bw, chosen_y + bh))
+            lx_end = chosen_x if chosen_x > px else (chosen_x + bw)
+            ly_end = chosen_y + bh / 2.0
+
+            c.saveState()
+            c.setStrokeColorRGB(0.28, 0.28, 0.28)
+            c.setLineWidth(0.75)
+            c.line(px, py, lx_end, ly_end)
+            c.setFillColorRGB(1.0, 1.0, 1.0)
+            c.setStrokeColorRGB(0.33, 0.33, 0.33)
+            c.setLineWidth(0.85)
+            c.roundRect(chosen_x, chosen_y, bw, bh, 2.8, stroke=1, fill=1)
+            c.setFillColorRGB(0.12, 0.12, 0.12)
+            c.setFont(font_name, 7.6)
+            c.drawCentredString(chosen_x + bw / 2.0, chosen_y + 3.6, code)
+            c.restoreState()
+
+    # 5. 현장 위치 마커 + 좌하단 범례 박스
+    c.saveState()
+    c.setFillColorRGB(0.86, 0.15, 0.15)
+    c.setStrokeColorRGB(0.86, 0.15, 0.15)
+    c.setLineWidth(1.4)
+    c.circle(CX, CY, 8.5, stroke=1, fill=0)
+    c.setStrokeColorRGB(1.0, 1.0, 1.0)
+    c.setLineWidth(1.2)
+    c.circle(CX, CY, 4.0, stroke=1, fill=1)
+    c.restoreState()
+
+    legend_cats = ordered_cats if ordered_cats else ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
+    leg_w = 98.0
+    leg_hdr_h = 19.0
+    leg_row_h = 17.5
+    leg_h = leg_hdr_h + len(legend_cats) * leg_row_h + 5.0
+    leg_x = 14.0
+    leg_y = 14.0
+
+    c.saveState()
+    c.setFillColorRGB(1.0, 1.0, 1.0)
+    c.setStrokeColorRGB(0.33, 0.33, 0.33)
+    c.setLineWidth(0.9)
+    c.rect(leg_x, leg_y, leg_w, leg_h, stroke=1, fill=1)
+    c.setFillColorRGB(0.43, 0.43, 0.43)
+    c.rect(leg_x, leg_y + leg_h - leg_hdr_h, leg_w, leg_hdr_h, stroke=0, fill=1)
+    c.setFillColorRGB(1.0, 1.0, 1.0)
+    c.setFont(font_name, 9.2)
+    c.drawCentredString(leg_x + leg_w / 2.0, leg_y + leg_h - 13.0, "범  례")
+    for idx, cat in enumerate(legend_cats):
+        ry = leg_y + leg_h - leg_hdr_h - 2.5 - (idx + 0.5) * leg_row_h
+        _draw_pdf_symbol(c, cat, leg_x + 16.0, ry, size=4.4)
+        c.setFillColorRGB(0.12, 0.12, 0.12)
+        c.setFont(font_name, 8.4)
+        c.drawString(leg_x + 30.0, ry - 3.0, cat)
+    c.restoreState()
+
+    c.showPage()
+    c.save()
+    return out_path
+
+
 def export_hwpx_report(
     sources: List[MaterialSource],
     site_name: str,
@@ -1937,12 +2195,9 @@ def export_hwpx_report(
     out_path: str | Path,
 ) -> Path:
     """
-    업로드하신 '재료원 조사.hwp' 양식을 그대로 반영한 한글 표준 보고서(.hwpx)를 생성합니다.
-    (한컴오피스 한글 2014~2024에서 더블클릭으로 바로 열리며, 필요 시 .hwp로 다른 이름 저장 가능)
-    구성:
-      - 표지 (시행사/설계사 결재란 + 사업명 + '재료원 조사' + 작성일)
-      - 1. 골재원 현황 및 생산능력 (자재별 6열 표: 구분 | 업체명 | 위치 | 전화번호 | 생산량/허가량 | 운반거리)
-      - 2. 재료원 조사 (전체 재료원 기호 총괄표 + 기준 현장)
+    업로드하신 '재료원 조사.hwp' 양식을 반영한 한컴오피스 표준 한글 보고서(.hwpx)를 생성합니다.
+    - 한컴오피스 한글(2014~2024) 내장 표준 글꼴(함초롬돋움 / 맑은 고딕) 및 정식 KS X 6101 구조 적용
+    - 주의: 파일 확장자를 .hwp로 직접 바꾸면 깨지므로, .hwpx 그대로 한글에서 더블클릭해 여세요.
     """
     import zipfile
     from datetime import datetime
@@ -1955,10 +2210,15 @@ def export_hwpx_report(
     today_str = datetime.now().strftime("%Y. %m.")
     full_date_str = datetime.now().strftime("%Y-%m-%d")
 
+    tbl_counter = [1000]
+    para_counter = [1]
+
     def p_xml(text: str, char_pr: int = 0, para_pr: int = 0, page_break: bool = False) -> str:
+        pid = para_counter[0]
+        para_counter[0] += 1
         pb = "1" if page_break else "0"
         return (
-            f'<hp:p id="0" paraPrIDRef="{para_pr}" styleIDRef="0" pageBreak="{pb}" columnBreak="0" merged="0">'
+            f'<hp:p id="{pid}" paraPrIDRef="{para_pr}" styleIDRef="0" pageBreak="{pb}" columnBreak="0" merged="0">'
             f'<hp:run charPrIDRef="{char_pr}"><hp:t>{xml_esc(text)}</hp:t></hp:run>'
             f'</hp:p>'
         )
@@ -1970,6 +2230,10 @@ def export_hwpx_report(
         center_cols: Optional[set] = None,
     ) -> str:
         center_cols = center_cols or set()
+        tbl_counter[0] += 1
+        tid = tbl_counter[0]
+        pid = para_counter[0]
+        para_counter[0] += 1
         total_w = sum(col_widths)
         row_cnt = len(rows)
         col_cnt = len(col_widths)
@@ -1979,7 +2243,7 @@ def export_hwpx_report(
             tc_parts: List[str] = []
             for c_idx in range(col_cnt):
                 val = str(row_vals[c_idx]) if c_idx < len(row_vals) else ""
-                bf_id = "2" if is_hdr else "1"
+                bf_id = "3" if is_hdr else "2"
                 cp_id = 2 if is_hdr else 0
                 pp_id = 1 if (is_hdr or c_idx in center_cols) else 0
                 w = col_widths[c_idx]
@@ -1997,9 +2261,9 @@ def export_hwpx_report(
             tr_parts.append(f'<hp:tr>{"".join(tc_parts)}</hp:tr>')
 
         return (
-            f'<hp:p id="0" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
+            f'<hp:p id="{pid}" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">'
             f'<hp:run charPrIDRef="0">'
-            f'<hp:tbl id="100" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="{row_cnt}" colCnt="{col_cnt}" cellSpacing="0" borderFillIDRef="1" noAdjust="0">'
+            f'<hp:tbl id="{tid}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="{row_cnt}" colCnt="{col_cnt}" cellSpacing="0" borderFillIDRef="2" noAdjust="0">'
             f'<hp:sz width="{total_w}" widthRelTo="ABSOLUTE" height="{row_cnt * 2400}" heightRelTo="ABSOLUTE" protect="0"/>'
             f'<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="COLUMN" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>'
             f'<hp:outMargin left="0" right="0" top="142" bottom="283"/>'
@@ -2071,7 +2335,7 @@ def export_hwpx_report(
     body_parts.append(p_xml("2. 재료원 조사", char_pr=5, para_pr=0, page_break=True))
     body_parts.append(
         p_xml(
-            "※ 재료원 위치도는 함께 다운로드한 일러스트 위치도(.svg)를 삽입하거나 그림으로 내보내어 첨부하세요.",
+            "※ 재료원 위치도는 함께 다운로드한 일러스트 위치도(.ai) 파일을 참고하여 삽입·편집하세요.",
             char_pr=0,
             para_pr=0,
         )
@@ -2116,81 +2380,94 @@ def export_hwpx_report(
         + '</hs:sec>'
     )
 
-    header_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" version="1.4" secCnt="1">
-  <hh:beginNum page="1" footnote="1" endnote="1" pic="1" tbl="1" equation="1"/>
-  <hh:refList>
-    <hh:fontfaces itemCnt="7">
-      <hh:fontface lang="HANGUL" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="LATIN" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="HANJA" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="JAPANESE" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="OTHER" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="SYMBOL" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-      <hh:fontface lang="USER" fontCnt="1"><hh:font id="0" face="맑은 고딕" type="TTF" isEmbedded="0"/></hh:fontface>
-    </hh:fontfaces>
-    <hh:borderFills itemCnt="2">
-      <hh:borderFill id="1" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">
-        <hh:slash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:backSlash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:topBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:bottomBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>
-      </hh:borderFill>
-      <hh:borderFill id="2" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">
-        <hh:slash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:backSlash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>
-        <hh:topBorder type="SOLID" width="0.4 mm" color="#222222"/>
-        <hh:bottomBorder type="SOLID" width="0.25 mm" color="#222222"/>
-        <hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>
-        <hc:fillBrush><hc:winBrush faceColor="#E8EEF5" hatchColor="#999999" alpha="0"/></hc:fillBrush>
-      </hh:borderFill>
-    </hh:borderFills>
-    <hh:charProperties itemCnt="7">
-      <hh:charPr id="0" height="950" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>
-      <hh:charPr id="1" height="1000" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>
-      <hh:charPr id="2" height="950" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>
-      <hh:charPr id="3" height="2400" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>
-      <hh:charPr id="4" height="1400" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>
-      <hh:charPr id="5" height="1350" textColor="#1F4E78" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>
-      <hh:charPr id="6" height="1100" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>
-    </hh:charProperties>
-    <hh:tabProperties itemCnt="1"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/></hh:tabProperties>
-    <hh:numberings itemCnt="1"><hh:numbering id="1" start="0"><hh:paraHead start="1" level="1" align="LEFT" useInstWidth="1" autoIndent="1" widthAdjust="0" textOffsetType="PERCENT" textOffset="50" numFormat="DIGIT" charPrIDRef="4294967295" checkable="0">^1.</hh:paraHead></hh:numbering></hh:numberings>
-    <hh:paraProperties itemCnt="2">
-      <hh:paraPr id="0" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">
-        <hh:align horizontal="LEFT" vertical="BASELINE"/>
-        <hh:heading type="NONE" idRef="0" level="0"/>
-        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
-        <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
-        <hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>
-        <hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>
-        <hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>
-      </hh:paraPr>
-      <hh:paraPr id="1" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">
-        <hh:align horizontal="CENTER" vertical="BASELINE"/>
-        <hh:heading type="NONE" idRef="0" level="0"/>
-        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
-        <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
-        <hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>
-        <hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>
-        <hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>
-      </hh:paraPr>
-    </hh:paraProperties>
-    <hh:styles itemCnt="1">
-      <hh:style id="0" type="PARA" name="바탕글" engName="Normal" paraPrIDRef="0" charPrIDRef="0" nextStyleIDRef="0" langID="1042" lockForm="0"/>
-    </hh:styles>
-  </hh:refList>
-</hh:head>"""
+    font_entry = (
+        '<hh:font id="0" face="함초롬돋움" type="TTF" isEmbedded="0">'
+        '<hh:typeInfo familyType="FCAT_GOTHIC" weight="6" proportion="4" contrast="0" strokeVariation="1" armStyle="1" letterform="1" midline="1" xHeight="1"/>'
+        '</hh:font>'
+        '<hh:font id="1" face="맑은 고딕" type="TTF" isEmbedded="0">'
+        '<hh:typeInfo familyType="FCAT_GOTHIC" weight="6" proportion="4" contrast="0" strokeVariation="1" armStyle="1" letterform="1" midline="1" xHeight="1"/>'
+        '</hh:font>'
+    )
+    fontfaces_xml = "".join(
+        f'<hh:fontface lang="{lang}" fontCnt="2">{font_entry}</hh:fontface>'
+        for lang in ("HANGUL", "LATIN", "HANJA", "JAPANESE", "OTHER", "SYMBOL", "USER")
+    )
+
+    header_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" version="1.4" secCnt="1">'
+        '<hh:beginNum page="1" footnote="1" endnote="1" pic="1" tbl="1" equation="1"/>'
+        '<hh:refList>'
+        f'<hh:fontfaces itemCnt="7">{fontfaces_xml}</hh:fontfaces>'
+        '<hh:borderFills itemCnt="3">'
+        '<hh:borderFill id="1" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
+        '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
+        '<hh:leftBorder type="NONE" width="0.1 mm" color="#000000"/><hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>'
+        '<hh:topBorder type="NONE" width="0.1 mm" color="#000000"/><hh:bottomBorder type="NONE" width="0.1 mm" color="#000000"/>'
+        '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
+        '</hh:borderFill>'
+        '<hh:borderFill id="2" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
+        '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>'
+        '<hh:topBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:bottomBorder type="SOLID" width="0.12 mm" color="#555555"/>'
+        '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
+        '</hh:borderFill>'
+        '<hh:borderFill id="3" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">'
+        '<hh:slash type="NONE" Crooked="0" isCounter="0"/><hh:backSlash type="NONE" Crooked="0" isCounter="0"/>'
+        '<hh:leftBorder type="SOLID" width="0.12 mm" color="#555555"/><hh:rightBorder type="SOLID" width="0.12 mm" color="#555555"/>'
+        '<hh:topBorder type="SOLID" width="0.4 mm" color="#222222"/><hh:bottomBorder type="SOLID" width="0.25 mm" color="#222222"/>'
+        '<hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>'
+        '<hc:fillBrush><hc:winBrush faceColor="#E8EEF5" hatchColor="#999999" alpha="0"/></hc:fillBrush>'
+        '</hh:borderFill>'
+        '</hh:borderFills>'
+        '<hh:charProperties itemCnt="7">'
+        '<hh:charPr id="0" height="950" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>'
+        '<hh:charPr id="1" height="1000" textColor="#000000" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/></hh:charPr>'
+        '<hh:charPr id="2" height="950" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
+        '<hh:charPr id="3" height="2400" textColor="#111111" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
+        '<hh:charPr id="4" height="1400" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
+        '<hh:charPr id="5" height="1350" textColor="#1F4E78" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
+        '<hh:charPr id="6" height="1100" textColor="#222222" shadeColor="none" useFontSpace="0" useKerning="0" symMark="NONE" borderFillIDRef="1"><hh:fontRef hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:spacing hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/><hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/><hh:bold/></hh:charPr>'
+        '</hh:charProperties>'
+        '<hh:tabProperties itemCnt="3"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/><hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/><hh:tabPr id="2" autoTabLeft="0" autoTabRight="1"/></hh:tabProperties>'
+        '<hh:numberings itemCnt="1"><hh:numbering id="1" start="0"><hh:paraHead start="1" level="1" align="LEFT" useInstWidth="1" autoIndent="1" widthAdjust="0" textOffsetType="PERCENT" textOffset="50" numFormat="DIGIT" charPrIDRef="4294967295" checkable="0">^1.</hh:paraHead></hh:numbering></hh:numberings>'
+        '<hh:paraProperties itemCnt="2">'
+        '<hh:paraPr id="0" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">'
+        '<hh:align horizontal="LEFT" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>'
+        '<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>'
+        '<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>'
+        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>'
+        '<hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>'
+        '<hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>'
+        '</hh:paraPr>'
+        '<hh:paraPr id="1" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="1" suppressLineNumbers="0" checked="0">'
+        '<hh:align horizontal="CENTER" vertical="BASELINE"/><hh:heading type="NONE" idRef="0" level="0"/>'
+        '<hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="KEEP_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>'
+        '<hh:autoSpacing eAsianEng="0" eAsianNum="0"/>'
+        '<hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>'
+        '<hh:lineSpacing type="PERCENT" value="145" unit="HWPUNIT"/>'
+        '<hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>'
+        '</hh:paraPr>'
+        '</hh:paraProperties>'
+        '<hh:styles itemCnt="1">'
+        '<hh:style id="0" type="PARA" name="바탕글" engName="Normal" paraPrIDRef="0" charPrIDRef="0" nextStyleIDRef="0" langID="1042" lockForm="0"/>'
+        '</hh:styles>'
+        '</hh:refList>'
+        '<hh:compatibleDocument targetProgram="HWP201X"><hh:layoutCompatibility/></hh:compatibleDocument>'
+        '</hh:head>'
+    )
 
     version_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" '
         'tagetApplication="WORDPROCESSOR" major="5" minor="1" micro="1" buildNumber="0" os="1" xmlVersion="1.4" application="Hancom Office Hangul" appVersion="11.0.0.0"/>'
+    )
+
+    settings_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<ha:HWPApplicationSetting xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0">'
+        '<ha:CaretPosition listIDRef="0" paraIDRef="0" pos="0"/>'
+        '</ha:HWPApplicationSetting>'
     )
 
     container_xml = (
@@ -2215,16 +2492,21 @@ def export_hwpx_report(
         '<opf:manifest>'
         '<opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>'
         '<opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/>'
+        '<opf:item id="settings" href="settings.xml" media-type="application/xml"/>'
         '</opf:manifest>'
         '<opf:spine><opf:itemref idref="section0" linear="yes"/></opf:spine>'
         '</opf:package>'
     )
 
+    prv_text = f"{site_name}\n재료원 조사\n기준 현장 : {site_address} (조사 반경 {radius_km:.0f}km)\n"
+
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mimetype", "application/hwp+zip", compress_type=zipfile.ZIP_STORED)
         zf.writestr("version.xml", version_xml.encode("utf-8"))
+        zf.writestr("settings.xml", settings_xml.encode("utf-8"))
         zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"))
         zf.writestr("META-INF/manifest.xml", manifest_xml.encode("utf-8"))
+        zf.writestr("Preview/PrvText.txt", prv_text.encode("utf-8"))
         zf.writestr("Contents/content.hpf", content_hpf.encode("utf-8"))
         zf.writestr("Contents/header.xml", header_xml.encode("utf-8"))
         zf.writestr("Contents/section0.xml", section_xml.encode("utf-8"))

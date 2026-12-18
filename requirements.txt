@@ -1,0 +1,11 @@
+streamlit
+requests
+pandas
+openpyxl
+xlrd
+python-calamine
+lxml
+beautifulsoup4
+folium
+pillow
+reportlab>=4.0.0
