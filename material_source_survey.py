@@ -151,12 +151,101 @@ EXCLUDE_CATEGORY_PATTERNS = [
 ]
 
 OFFICE_ADDRESS_REGEX = re.compile(
-    r"(\d+\s*층|\d+\s*호|\d+\s*동\s*\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|씨티텔|시티텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|아파트|테헤란로|여의대로|세종대로|종로)"
+    r"(\d+\s*층|\d+\s*호|제?[가-힣a-zA-Z]?\d+호|\d+\s*동\s*\d+|지하\s*\d+|B\d+|\d+F\b|빌딩|타워|오피스|씨티텔|시티텔|지식산업|비즈니스센터|테크노|프라자|플라자|상가|아파트|빌라|맨션|멘션|원룸|주택|하우스|팰리스|하이츠|리젠시|센트럴|스퀘어|아케이드|회관|코아|아이테코|밸리|사옥|주상복합|근린생활|테헤란로|여의대로|세종대로|종로)"
+)
+
+OFFICE_BUILDING_NAME_REGEX = re.compile(
+    r"(빌딩|타워|오피스|상가|아파트|빌라|맨션|멘션|프라자|플라자|센터|밸리|하우스|팰리스|하이츠|스퀘어|회관|테코|파크|리빙텔|원룸|모텔|호텔|은행|병원|의원|교회|학교|주민센터|읍사무소|면사무소|시청|군청|구청|코아|아케이드|주상복합)"
+)
+
+PLANT_BUILDING_NAME_REGEX = re.compile(
+    r"(공장|플랜트|석산(?!업)|채석|쇄석|골재|크라샤|크러셔|파쇄|선별|야적장|산업단지|산단|농공단지|석재단지|레미콘|아스콘)"
+)
+
+TOCYCLE_PLANT_NAME_REGEX = re.compile(
+    r"(크라샤|크러셔|쇄석|파쇄|선별|석산(?!업)|채석|골재|순환|재생|석재|스톤|모래|자갈|공장|플랜트|채취장|야적장|광업|광산(?!업)|석회|레미콘|아스콘|콘크리트|환경|자원)"
+)
+
+TOCYCLE_EXPLICIT_PLANT_REGEX = re.compile(
+    r"(크라샤|크러셔|쇄석|파쇄|선별|골재|공장|플랜트|채석장|석산(?!업))"
+)
+
+TOCYCLE_IND_SITE_REGEX = re.compile(
+    r"(산업단지|산단|농공단지|석재단지|공단|공업단지|공장)"
+)
+
+TOCYCLE_NON_PLANT_NAME_REGEX = re.compile(
+    r"(본사|사무실|사무소|영업소|지사|지점|출장소|연구소|대리점|해운|선박|해상|항만|물류|운송|운수|통운|중기|크레인|임대|렌탈|유통|상사|무역|도매|판매|건재|철물|종합건설|건설|토건|엔지니어링|이앤씨|E&C|설계|감리|컨설팅|인력|용역|철거|TEST|테스트)",
+    re.IGNORECASE,
 )
 
 INDUSTRIAL_OR_RURAL_ADDR_REGEX = re.compile(
-    r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|공단|공업|기계단지|물류단지)"
+    r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|석재단지|공단|공업|기계단지|물류단지)"
 )
+
+
+def is_office_building_name(building_name: str) -> bool:
+    """카카오 지오코딩 건물명이 일반 사무실·상가·주거용 건물인지 판정합니다."""
+    bname = str(building_name or "").strip()
+    if not bname:
+        return False
+    if PLANT_BUILDING_NAME_REGEX.search(bname):
+        return False
+    return bool(OFFICE_BUILDING_NAME_REGEX.search(bname))
+
+
+def is_tocycle_valid_site(
+    raw_type: str,
+    name: str,
+    address: str,
+    building_name: str = "",
+    filter_mode: str = "strict",
+) -> bool:
+    """
+    토석정보공유시스템(TOCYCLE) 데이터를 용도별로 정밀 필터링합니다.
+    - 사토장(토사 반입)·토취장(토사 반출/공급): 사무실/상가 건물 주소만 제외하고 등록 현장 유지
+    - 순환골재: 사무실·비생산 중개/운송 업체 제외, 실제 파쇄·선별 공장 유지
+    - 골재업체: 임야주소 여부와 무관하게 사무실·건설·엔지니어링·운송사를 제외하고
+      크라샤·쇄석·파쇄·골재생산 공장 및 산업단지 입주 공장만 선별
+    """
+    mode = filter_mode or "strict"
+    if mode == "off":
+        return True
+
+    type_str = str(raw_type or "").strip()
+    name_str = str(name or "").strip()
+    addr_str = str(address or "").strip()
+    bname_str = str(building_name or "").strip()
+    if not name_str or not addr_str:
+        return False
+    if "test" in name_str.lower() or "테스트" in name_str:
+        return False
+    if OFFICE_ADDRESS_REGEX.search(addr_str):
+        return False
+    if is_office_building_name(bname_str):
+        return False
+
+    # 사토장(흙 반입)·토취장(흙 반출/공급)은 실제 등록된 토사 현장이므로 공장 키워드 없이도 유지
+    if "사토" in type_str or "토취" in type_str:
+        return True
+
+    if mode == "normal":
+        return not any(w in name_str for w in HARD_OFFICE_KEYWORDS)
+
+    # strict 모드: 비생산(건설·엔지니어링·운송·유통·사무실) 제외
+    if TOCYCLE_NON_PLANT_NAME_REGEX.search(name_str) and not TOCYCLE_EXPLICIT_PLANT_REGEX.search(name_str):
+        return False
+
+    # 순환골재업체는 건설폐기물 파쇄(크라샤) 생산공장이므로 사무실 제외 후 통과
+    if "순환" in type_str:
+        return True
+
+    # 골재업체: 실제 골재생산공장 키워드 또는 산업단지/공장 입지 필수 (임야주소만으로 통과시키지 않음)
+    if TOCYCLE_PLANT_NAME_REGEX.search(name_str) or TOCYCLE_IND_SITE_REGEX.search(addr_str):
+        return True
+    if bname_str and PLANT_BUILDING_NAME_REGEX.search(bname_str):
+        return True
+    return False
 
 
 # =============================================================================
@@ -585,7 +674,9 @@ class KakaoAPIClient:
             return None
 
         doc = docs[0]
-        addr_info = doc.get("address") or doc.get("road_address") or {}
+        road_info = doc.get("road_address") or {}
+        jibun_info = doc.get("address") or {}
+        addr_info = jibun_info or road_info or {}
         result = {
             "lat": float(doc["y"]),
             "lng": float(doc["x"]),
@@ -594,6 +685,7 @@ class KakaoAPIClient:
             "address": doc.get("road_address_name")
             or doc.get("address_name")
             or clean_addr,
+            "building_name": str(road_info.get("building_name") or "").strip(),
         }
         self.geocode_cache[clean_addr] = result
         return result
@@ -1151,14 +1243,24 @@ def load_tocycle_file(
         if not cat:
             continue
 
-        # 지오코딩 전에 실무 사무실·빌딩 층/호수·상가·운수/토건 업체 먼저 제외
-        if is_noise_place(name, raw_type, raw_addr, filter_mode=filter_mode):
+        # 1차 사전 필터: 사무실·비생산 업체 제외 (사토장·토취장은 등록 현장 유지, 골재업체는 생산공장만 선별)
+        if not is_tocycle_valid_site(raw_type, name, raw_addr, filter_mode=filter_mode):
             excluded_offices += 1
             continue
 
         geo_query = re.sub(r"외\s*\d+필.*$|등\s*\d+필.*$", "", raw_addr).strip()
         geo = api.geocode(geo_query)
         if not geo:
+            cleaned_q = re.sub(r"\s+[a-zA-Z0-9_-]{4,}$", "", geo_query).strip()
+            if cleaned_q and cleaned_q != geo_query:
+                geo = api.geocode(cleaned_q)
+        if not geo:
+            continue
+
+        # 2차 지오코딩 후 필터: 카카오 건물명이 사무실·상가·주거용 빌딩이면 제외
+        bname = geo.get("building_name", "")
+        if not is_tocycle_valid_site(raw_type, name, raw_addr, building_name=bname, filter_mode=filter_mode):
+            excluded_offices += 1
             continue
 
         dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
@@ -1168,10 +1270,16 @@ def load_tocycle_file(
         phone = str(row.get(col_phone) or "").strip() if col_phone and pd.notna(row.get(col_phone)) else ""
         ceo = str(row.get(col_ceo) or "").strip() if col_ceo and pd.notna(row.get(col_ceo)) else ""
         notes = []
-        if raw_type and raw_type.lower() != "nan":
+        if cat == "사토장":
+            notes.append("사토장(토사 반입)")
+        elif cat == "토취장":
+            notes.append("토취장(토사 반출·공급)")
+        elif raw_type and raw_type.lower() != "nan":
             notes.append(f"구분: {raw_type}")
         if ceo and ceo.lower() != "nan":
             notes.append(f"대표: {ceo}")
+        if bname:
+            notes.append(f"시설: {bname}")
         if raw_note and raw_note.lower() != "nan":
             notes.append(raw_note[:40])
 
