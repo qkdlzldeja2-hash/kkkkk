@@ -1694,6 +1694,594 @@ def _fetch_basemap_png_base64(
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _rects_overlap(
+    a: Tuple[float, float, float, float],
+    b: Tuple[float, float, float, float],
+    pad: float = 0.0,
+) -> bool:
+    """축 정렬 사각형(x1, y1, x2, y2)의 겹침 여부를 pad 여백을 포함해 반환합니다."""
+    return not (
+        a[2] + pad < b[0]
+        or a[0] > b[2] + pad
+        or a[3] + pad < b[1]
+        or a[1] > b[3] + pad
+    )
+
+
+def _segments_intersect(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    p3: Tuple[float, float],
+    p4: Tuple[float, float],
+    eps: float = 1e-4,
+) -> bool:
+    """두 선분 (p1-p2), (p3-p4)의 교차 여부를 판정합니다. 동일 좌표 출발점(0.5pt 미만)은 무시합니다."""
+    if (
+        max(p1[0], p2[0]) < min(p3[0], p4[0]) - eps
+        or max(p3[0], p4[0]) < min(p1[0], p2[0]) - eps
+        or max(p1[1], p2[1]) < min(p3[1], p4[1]) - eps
+        or max(p3[1], p4[1]) < min(p1[1], p2[1]) - eps
+    ):
+        return False
+
+    for a in (p1, p2):
+        for b in (p3, p4):
+            if math.hypot(a[0] - b[0], a[1] - b[1]) < 0.5:
+                return False
+
+    def cross(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    d1 = cross(p3, p4, p1)
+    d2 = cross(p3, p4, p2)
+    d3 = cross(p1, p2, p3)
+    d4 = cross(p1, p2, p4)
+
+    if ((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps)) and (
+        (d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps)
+    ):
+        return True
+
+    def on_segment_strict(
+        a: Tuple[float, float], b: Tuple[float, float], p: Tuple[float, float]
+    ) -> bool:
+        return (
+            min(a[0], b[0]) + eps < p[0] < max(a[0], b[0]) - eps
+            or min(a[1], b[1]) + eps < p[1] < max(a[1], b[1]) - eps
+        )
+
+    if abs(d1) <= eps and on_segment_strict(p3, p4, p1):
+        return True
+    if abs(d2) <= eps and on_segment_strict(p3, p4, p2):
+        return True
+    if abs(d3) <= eps and on_segment_strict(p1, p2, p3):
+        return True
+    if abs(d4) <= eps and on_segment_strict(p1, p2, p4):
+        return True
+    return False
+
+
+def _segment_intersects_rect(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    rect: Tuple[float, float, float, float],
+    shrink: float = 0.8,
+) -> bool:
+    """선분이 사각형(rect 내부 shrink만큼 축소)과 관통·교차하는지 판정합니다."""
+    x1, y1, x2, y2 = rect
+    if x2 - x1 > shrink * 2.0:
+        x1 += shrink
+        x2 -= shrink
+    if y2 - y1 > shrink * 2.0:
+        y1 += shrink
+        y2 -= shrink
+
+    if x1 < p1[0] < x2 and y1 < p1[1] < y2:
+        return True
+    if x1 < p2[0] < x2 and y1 < p2[1] < y2:
+        return True
+
+    edges = (
+        ((x1, y1), (x2, y1)),
+        ((x2, y1), (x2, y2)),
+        ((x2, y2), (x1, y2)),
+        ((x1, y2), (x1, y1)),
+    )
+    for e1, e2 in edges:
+        if _segments_intersect(p1, p2, e1, e2):
+            return True
+    return False
+
+
+def _polylines_intersect(
+    poly1: List[Tuple[float, float]],
+    poly2: List[Tuple[float, float]],
+) -> bool:
+    """두 폴리라인의 교차 여부를 판정합니다."""
+    if len(poly1) < 2 or len(poly2) < 2:
+        return False
+    for i in range(len(poly1) - 1):
+        for j in range(len(poly2) - 1):
+            if _segments_intersect(poly1[i], poly1[i + 1], poly2[j], poly2[j + 1]):
+                return True
+    return False
+
+
+def _polyline_intersects_rect(
+    poly: List[Tuple[float, float]],
+    rect: Tuple[float, float, float, float],
+    shrink: float = 0.8,
+) -> bool:
+    """폴리라인이 사각형과 관통·교차하는지 판정합니다."""
+    if len(poly) < 2:
+        return False
+    for i in range(len(poly) - 1):
+        if _segment_intersects_rect(poly[i], poly[i + 1], rect, shrink=shrink):
+            return True
+    return False
+
+
+def _polyline_length(poly: List[Tuple[float, float]]) -> float:
+    """폴리라인의 전체 길이를 반환합니다."""
+    total = 0.0
+    for i in range(len(poly) - 1):
+        total += math.hypot(poly[i + 1][0] - poly[i][0], poly[i + 1][1] - poly[i][1])
+    return total
+
+
+def _trim_start_point(
+    px: float,
+    py: float,
+    tx: float,
+    ty: float,
+    offset: float,
+) -> Tuple[float, float]:
+    """아이콘 중심 (px, py)에서 목표점 (tx, ty) 방향으로 offset만큼 띄운 시작점을 반환합니다."""
+    vx = tx - px
+    vy = ty - py
+    seg_len = math.hypot(vx, vy)
+    if seg_len <= 1e-6 or seg_len <= offset + 0.4:
+        return (px, py)
+    ratio = offset / seg_len
+    return (px + vx * ratio, py + vy * ratio)
+
+
+def _build_leader_polyline(
+    px: float,
+    py: float,
+    bx: float,
+    by: float,
+    bw: float,
+    bh: float,
+    icon_r: float,
+) -> List[Tuple[float, float]]:
+    """
+    아이콘 테두리 바깥(icon_r + 1.2)에서 출발해 라벨 박스 가장 가까운 변 중앙으로 이어지는
+    45도 + 수평(또는 수직) 꺾은선 지시선 좌표를 생성합니다.
+    """
+    start_offset = icon_r + 1.2
+    bcx = bx + bw / 2.0
+    bcy = by + bh / 2.0
+    dx = bcx - px
+    dy = bcy - py
+
+    # 수평/측면 연결 우선
+    if abs(dx) >= bw * 0.45 or abs(dy) < bh * 0.8:
+        if bcx >= px:
+            ex, ey = bx, bcy
+            avail_x = ex - px
+            if avail_x > icon_r + 2.0:
+                if abs(ey - py) <= 2.5:
+                    sx, sy = _trim_start_point(px, py, ex, ey, start_offset)
+                    return [(sx, sy), (ex, ey)]
+                stub = min(10.0, max(4.0, avail_x * 0.32))
+                if avail_x >= abs(ey - py) + stub:
+                    kx, ky = px + abs(ey - py), ey
+                else:
+                    kx, ky = ex - stub, ey
+                sx, sy = _trim_start_point(px, py, kx, ky, start_offset)
+                return [(sx, sy), (kx, ky), (ex, ey)]
+        else:
+            ex, ey = bx + bw, bcy
+            avail_x = px - ex
+            if avail_x > icon_r + 2.0:
+                if abs(ey - py) <= 2.5:
+                    sx, sy = _trim_start_point(px, py, ex, ey, start_offset)
+                    return [(sx, sy), (ex, ey)]
+                stub = min(10.0, max(4.0, avail_x * 0.32))
+                if avail_x >= abs(ey - py) + stub:
+                    kx, ky = px - abs(ey - py), ey
+                else:
+                    kx, ky = ex + stub, ey
+                sx, sy = _trim_start_point(px, py, kx, ky, start_offset)
+                return [(sx, sy), (kx, ky), (ex, ey)]
+
+    # 수직/상하 연결 (라벨이 아이콘 바로 위/아래이거나 수평 여유가 부족한 경우)
+    ex = bcx
+    ey = by if bcy >= py else (by + bh)
+    abs_dx = abs(ex - px)
+    avail_y = abs(ey - py)
+    v_stub = min(8.0, avail_y * 0.35)
+    if abs_dx <= 2.5:
+        sx, sy = _trim_start_point(px, py, ex, ey, start_offset)
+        return [(sx, sy), (ex, ey)]
+    if avail_y >= abs_dx + v_stub:
+        kx = ex
+        ky = py + (abs_dx if ey > py else -abs_dx)
+        sx, sy = _trim_start_point(px, py, kx, ky, start_offset)
+        return [(sx, sy), (kx, ky), (ex, ey)]
+    sx, sy = _trim_start_point(px, py, ex, ey, start_offset)
+    return [(sx, sy), (ex, ey)]
+
+
+def _compute_clean_label_layout(
+    entries: List[Dict[str, Any]],
+    canvas_w: float,
+    canvas_h: float,
+    center_x: float,
+    center_y: float,
+    fixed_obstacles: List[Tuple[float, float, float, float]],
+    icon_r: float,
+    margin: float = 10.0,
+    box_pad: float = 2.8,
+) -> List[Dict[str, Any]]:
+    """
+    지시선 최소화형 라벨 배치 알고리즘:
+    - Pass 1: 여유 구간은 아이콘 바로 옆에 지시선 없이(needs_leader=False) 배치
+    - Pass 2: 밀집 구간만 바깥 방향 확장 링 + 교차 패널티 최소화로 짧은 꺾은선 지시선 배치
+    - Pass 3: 지시선 교차 쌍에 대해 2-opt 스왑으로 선 교차 최소화
+    """
+    n_entries = len(entries)
+    if n_entries == 0:
+        return []
+
+    icon_boxes: List[Tuple[float, float, float, float]] = [
+        (
+            e["px"] - icon_r - 1.5,
+            e["py"] - icon_r - 1.5,
+            e["px"] + icon_r + 1.5,
+            e["py"] + icon_r + 1.5,
+        )
+        for e in entries
+    ]
+
+    neighbor_counts: List[int] = [0] * n_entries
+    theta_outs: List[float] = [0.0] * n_entries
+    for i, e in enumerate(entries):
+        px, py = e["px"], e["py"]
+        n_cnt = 0
+        sum_dx, sum_dy, far_cnt = 0.0, 0.0, 0
+        for j, other in enumerate(entries):
+            if i == j:
+                continue
+            ddx = other["px"] - px
+            ddy = other["py"] - py
+            dist = math.hypot(ddx, ddy)
+            if dist <= 40.0:
+                n_cnt += 1
+            if dist <= 65.0:
+                sum_dx += other["px"]
+                sum_dy += other["py"]
+                far_cnt += 1
+        neighbor_counts[i] = n_cnt
+        if far_cnt > 0:
+            avg_x = sum_dx / far_cnt
+            avg_y = sum_dy / far_cnt
+            ox = px - avg_x
+            oy = py - avg_y
+            if math.hypot(ox, oy) > 1.0:
+                theta_outs[i] = math.atan2(oy, ox)
+            else:
+                theta_outs[i] = math.atan2(py - center_y, px - center_x)
+        else:
+            theta_outs[i] = math.atan2(py - center_y, px - center_x)
+
+    results: List[Optional[Dict[str, Any]]] = [None] * n_entries
+    placed_boxes: List[Tuple[float, float, float, float]] = []
+    placed_indices: List[int] = []
+    placed_leader_indices: List[int] = []
+
+    def is_box_clear(rect: Tuple[float, float, float, float]) -> bool:
+        for obs in fixed_obstacles:
+            if _rects_overlap(rect, obs, pad=1.5):
+                return False
+        for ib in icon_boxes:
+            if _rects_overlap(rect, ib, pad=1.0):
+                return False
+        for pb in placed_boxes:
+            if _rects_overlap(rect, pb, pad=box_pad):
+                return False
+        return True
+
+    # Pass 1: 여유 구간은 지시선 없이 아이콘 인접 배치
+    g = icon_r + 3.2
+    pass1_order = sorted(
+        range(n_entries),
+        key=lambda idx: (
+            neighbor_counts[idx],
+            math.hypot(entries[idx]["px"] - center_x, entries[idx]["py"] - center_y),
+        ),
+    )
+    unplaced: List[int] = []
+
+    for idx in pass1_order:
+        e = entries[idx]
+        px, py, bw, bh = e["px"], e["py"], e["bw"], e["bh"]
+        raw_cands = [
+            (px + g, py - bh / 2.0, True),
+            (px - g - bw, py - bh / 2.0, True),
+            (px - bw / 2.0, py + g, True),
+            (px - bw / 2.0, py - g - bh, True),
+            (px + g * 0.85, py + g * 0.55, False),
+            (px + g * 0.85, py - g * 0.55 - bh, False),
+            (px - g * 0.85 - bw, py + g * 0.55, False),
+            (px - g * 0.85 - bw, py - g * 0.55 - bh, False),
+        ]
+        if neighbor_counts[idx] > 0:
+            tx = math.cos(theta_outs[idx])
+            ty = math.sin(theta_outs[idx])
+
+            def cand_align_score(cand: Tuple[float, float, bool]) -> float:
+                cbx, cby, is_card = cand
+                vx = (cbx + bw / 2.0) - px
+                vy = (cby + bh / 2.0) - py
+                vlen = math.hypot(vx, vy)
+                dot = (vx * tx + vy * ty) / vlen if vlen > 1e-6 else 0.0
+                return -(dot + (0.05 if is_card else 0.0))
+
+            raw_cands.sort(key=cand_align_score)
+
+        placed = False
+        for cbx, cby, _is_card in raw_cands:
+            if (
+                cbx < margin
+                or cby < margin
+                or cbx + bw > canvas_w - margin
+                or cby + bh > canvas_h - margin
+            ):
+                continue
+            rect = (cbx, cby, cbx + bw, cby + bh)
+            if is_box_clear(rect):
+                results[idx] = {
+                    "id_key": e["id_key"],
+                    "cat": e["cat"],
+                    "code": e["code"],
+                    "px": px,
+                    "py": py,
+                    "bw": bw,
+                    "bh": bh,
+                    "bx": cbx,
+                    "by": cby,
+                    "needs_leader": False,
+                    "polyline": [],
+                }
+                placed_boxes.append(rect)
+                placed_indices.append(idx)
+                placed = True
+                break
+        if not placed:
+            unplaced.append(idx)
+
+    # Pass 2: 밀집 구간만 짧은 비교차 꺾은선 지시선 배치
+    unplaced.sort(
+        key=lambda idx: (
+            math.atan2(entries[idx]["py"] - center_y, entries[idx]["px"] - center_x),
+            -math.hypot(entries[idx]["px"] - center_x, entries[idx]["py"] - center_y),
+        )
+    )
+    rings = (24.0, 34.0, 46.0, 60.0, 76.0, 94.0, 114.0, 138.0, 166.0, 198.0, 235.0, 275.0)
+    angle_deltas = (0, 15, -15, 30, -30, 45, -45, 65, -65, 90, -90, 120, -120, 150, -150, 180)
+
+    for idx in unplaced:
+        e = entries[idx]
+        px, py, bw, bh = e["px"], e["py"], e["bw"], e["bh"]
+        theta_out = theta_outs[idx]
+
+        best_score = float("inf")
+        best_pos: Optional[Tuple[float, float, List[Tuple[float, float]]]] = None
+        first_valid_ring_idx: Optional[int] = None
+
+        for r_idx, dist in enumerate(rings):
+            ring_has_clean = False
+            for d_deg in angle_deltas:
+                ang = theta_out + math.radians(d_deg)
+                cx_t = px + dist * math.cos(ang)
+                cy_t = py + dist * math.sin(ang)
+                bx = max(margin, min(canvas_w - bw - margin, cx_t - bw / 2.0))
+                by = max(margin, min(canvas_h - bh - margin, cy_t - bh / 2.0))
+                rect = (bx, by, bx + bw, by + bh)
+                if not is_box_clear(rect):
+                    continue
+                if first_valid_ring_idx is None:
+                    first_valid_ring_idx = r_idx
+
+                poly = _build_leader_polyline(px, py, bx, by, bw, bh, icon_r)
+                leader_crossings = 0
+                for li in placed_leader_indices:
+                    other_res = results[li]
+                    if other_res is not None and _polylines_intersect(poly, other_res["polyline"]):
+                        leader_crossings += 1
+                box_hits = 0
+                for pb in placed_boxes:
+                    if _polyline_intersects_rect(poly, pb, shrink=0.8):
+                        box_hits += 1
+                icon_hits = 0
+                for j, ib in enumerate(icon_boxes):
+                    if j != idx and _polyline_intersects_rect(poly, ib, shrink=0.8):
+                        icon_hits += 1
+
+                score = (
+                    dist
+                    + 0.25 * abs(d_deg)
+                    + 5000.0 * leader_crossings
+                    + 2500.0 * box_hits
+                    + 600.0 * icon_hits
+                )
+                if score < best_score:
+                    best_score = score
+                    best_pos = (bx, by, poly)
+                if leader_crossings == 0 and box_hits == 0 and icon_hits == 0:
+                    ring_has_clean = True
+
+            if ring_has_clean:
+                break
+            if first_valid_ring_idx is not None and r_idx >= first_valid_ring_idx + 2:
+                break
+
+        # 초밀집 지역 폴백: 겹침 면적이 가장 적은 위치를 선택
+        if best_pos is None:
+            fb_best_pen = float("inf")
+            fb_pos: Tuple[float, float] = (
+                max(margin, min(canvas_w - bw - margin, px + 24.0)),
+                max(margin, min(canvas_h - bh - margin, py - bh / 2.0)),
+            )
+            for dist in (36.0, 72.0, 118.0, 172.0, 235.0):
+                for d_deg in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180):
+                    ang = theta_out + math.radians(d_deg)
+                    bx = max(margin, min(canvas_w - bw - margin, px + dist * math.cos(ang) - bw / 2.0))
+                    by = max(margin, min(canvas_h - bh - margin, py + dist * math.sin(ang) - bh / 2.0))
+                    rect = (bx, by, bx + bw, by + bh)
+                    pen = 0.0
+                    for obs in fixed_obstacles:
+                        if _rects_overlap(rect, obs, pad=1.0):
+                            pen += 100.0
+                    for ib in icon_boxes:
+                        if _rects_overlap(rect, ib, pad=1.0):
+                            pen += 40.0
+                    for pb in placed_boxes:
+                        if _rects_overlap(rect, pb, pad=box_pad):
+                            ox = max(0.0, min(rect[2], pb[2]) - max(rect[0], pb[0]))
+                            oy = max(0.0, min(rect[3], pb[3]) - max(rect[1], pb[1]))
+                            pen += 10.0 + ox * oy
+                    pen += dist * 0.02
+                    if pen < fb_best_pen:
+                        fb_best_pen = pen
+                        fb_pos = (bx, by)
+            bx, by = fb_pos
+            poly = _build_leader_polyline(px, py, bx, by, bw, bh, icon_r)
+            best_pos = (bx, by, poly)
+
+        bx, by, poly = best_pos
+        rect = (bx, by, bx + bw, by + bh)
+        results[idx] = {
+            "id_key": e["id_key"],
+            "cat": e["cat"],
+            "code": e["code"],
+            "px": px,
+            "py": py,
+            "bw": bw,
+            "bh": bh,
+            "bx": bx,
+            "by": by,
+            "needs_leader": True,
+            "polyline": poly,
+        }
+        placed_boxes.append(rect)
+        placed_indices.append(idx)
+        placed_leader_indices.append(idx)
+
+    # Pass 3: 2-opt 교차 해제 스왑 (최대 4회 반복)
+    if len(placed_leader_indices) >= 2:
+        box_rect_by_idx: Dict[int, Tuple[float, float, float, float]] = {}
+        for idx in placed_indices:
+            r = results[idx]
+            if r is not None:
+                box_rect_by_idx[idx] = (r["bx"], r["by"], r["bx"] + r["bw"], r["by"] + r["bh"])
+
+        def is_swap_box_clear(rect: Tuple[float, float, float, float], skip_a: int, skip_b: int) -> bool:
+            for obs in fixed_obstacles:
+                if _rects_overlap(rect, obs, pad=1.5):
+                    return False
+            for ib in icon_boxes:
+                if _rects_overlap(rect, ib, pad=1.0):
+                    return False
+            for k, pb in box_rect_by_idx.items():
+                if k == skip_a or k == skip_b:
+                    continue
+                if _rects_overlap(rect, pb, pad=box_pad):
+                    return False
+            return True
+
+        def pair_crossings_and_len(
+            i_idx: int,
+            j_idx: int,
+            poly_i: List[Tuple[float, float]],
+            poly_j: List[Tuple[float, float]],
+        ) -> Tuple[int, float]:
+            cross = 1 if _polylines_intersect(poly_i, poly_j) else 0
+            for k in placed_leader_indices:
+                if k == i_idx or k == j_idx:
+                    continue
+                rk = results[k]
+                if rk is None:
+                    continue
+                pk = rk["polyline"]
+                if _polylines_intersect(poly_i, pk):
+                    cross += 1
+                if _polylines_intersect(poly_j, pk):
+                    cross += 1
+            return cross, _polyline_length(poly_i) + _polyline_length(poly_j)
+
+        for _pass in range(4):
+            swapped_any = False
+            m_len = len(placed_leader_indices)
+            for a_pos in range(m_len):
+                i_idx = placed_leader_indices[a_pos]
+                ri = results[i_idx]
+                if ri is None:
+                    continue
+                for b_pos in range(a_pos + 1, m_len):
+                    j_idx = placed_leader_indices[b_pos]
+                    rj = results[j_idx]
+                    if rj is None:
+                        continue
+                    if not _polylines_intersect(ri["polyline"], rj["polyline"]):
+                        continue
+
+                    ci_x = ri["bx"] + ri["bw"] / 2.0
+                    ci_y = ri["by"] + ri["bh"] / 2.0
+                    cj_x = rj["bx"] + rj["bw"] / 2.0
+                    cj_y = rj["by"] + rj["bh"] / 2.0
+
+                    ni_bx = max(margin, min(canvas_w - ri["bw"] - margin, cj_x - ri["bw"] / 2.0))
+                    ni_by = max(margin, min(canvas_h - ri["bh"] - margin, cj_y - ri["bh"] / 2.0))
+                    nj_bx = max(margin, min(canvas_w - rj["bw"] - margin, ci_x - rj["bw"] / 2.0))
+                    nj_by = max(margin, min(canvas_h - rj["bh"] - margin, ci_y - rj["bh"] / 2.0))
+
+                    ni_rect = (ni_bx, ni_by, ni_bx + ri["bw"], ni_by + ri["bh"])
+                    nj_rect = (nj_bx, nj_by, nj_bx + rj["bw"], nj_by + rj["bh"])
+                    if _rects_overlap(ni_rect, nj_rect, pad=box_pad):
+                        continue
+                    if not is_swap_box_clear(ni_rect, i_idx, j_idx):
+                        continue
+                    if not is_swap_box_clear(nj_rect, i_idx, j_idx):
+                        continue
+
+                    new_poly_i = _build_leader_polyline(
+                        ri["px"], ri["py"], ni_bx, ni_by, ri["bw"], ri["bh"], icon_r
+                    )
+                    new_poly_j = _build_leader_polyline(
+                        rj["px"], rj["py"], nj_bx, nj_by, rj["bw"], rj["bh"], icon_r
+                    )
+
+                    old_cross, old_len = pair_crossings_and_len(
+                        i_idx, j_idx, ri["polyline"], rj["polyline"]
+                    )
+                    new_cross, new_len = pair_crossings_and_len(
+                        i_idx, j_idx, new_poly_i, new_poly_j
+                    )
+                    if new_cross < old_cross or (new_cross == old_cross and new_len < old_len - 1.0):
+                        ri["bx"], ri["by"], ri["polyline"] = ni_bx, ni_by, new_poly_i
+                        rj["bx"], rj["by"], rj["polyline"] = nj_bx, nj_by, new_poly_j
+                        box_rect_by_idx[i_idx] = ni_rect
+                        box_rect_by_idx[j_idx] = nj_rect
+                        swapped_any = True
+            if not swapped_any:
+                break
+
+    return [r for r in results if r is not None]
+
+
 def _svg_symbol_markup(category: str, cx: float, cy: float, size: float = 8.0, fill: str = "#555555") -> str:
     """재료원 조사.ai 양식에 맞춘 자재별 기하 도형(■/▲/●/✡/◆ 등) SVG 요소를 반환합니다."""
     s = size
@@ -1744,8 +2332,8 @@ def export_illustrator_svg(
     """
     업로드하신 '재료원 조사.ai' 양식과 동일한 구성의 Adobe Illustrator 편집용 벡터 위치도(.svg)를 생성합니다.
     - 가로형 1200x720 캔버스 (재료원 조사.ai 비율 509.67x306.14pt 일치)
-    - 5개 레이어: 01_배경지도, 02_반경원, 03_자재별_아이콘, 04_기호_라벨, 05_현장_및_범례
-    - 자재별 도형(■ 레미콘, ▲ 아스콘, ● 석산골재, ✡ 골재, ◆ 순환골재) + 기호(RC-1, AC-1, S-1, Q-1, ET-1)
+    - 6개 레이어 그룹: 01_배경지도, 02_반경원, 03_지시선(자재별), 04_자재별_아이콘(자재별), 05_기호_라벨(자재별), 06_현장_및_범례
+    - 지시선 최소화형: 여유 구간은 아이콘 바로 옆에 선 없이 배치하고, 밀집 구간만 짧은 45° 꺾은선 연결
     """
     from xml.sax.saxutils import escape as xml_esc
 
@@ -1789,7 +2377,7 @@ def export_illustrator_svg(
         '  <defs>',
         '    <style>',
         '      .ring-label { font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size: 12px; font-weight: 700; fill: #FFFFFF; }',
-        '      .code-label { font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size: 11px; font-weight: 700; fill: #222222; }',
+        '      .code-label { font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size: 10px; font-weight: 700; fill: #222222; }',
         '      .legend-title { font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size: 13px; font-weight: 700; fill: #FFFFFF; }',
         '      .legend-text { font-family: "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size: 12px; font-weight: 600; fill: #222222; }',
         '    </style>',
@@ -1814,6 +2402,7 @@ def export_illustrator_svg(
         cur_r += step_val
     ring_steps.append(r_km)
 
+    fixed_obstacles: List[Tuple[float, float, float, float]] = []
     diag_ang = math.radians(32.0)
     for rk in ring_steps:
         rp = rk * 1000.0 / m_per_px
@@ -1826,6 +2415,7 @@ def export_illustrator_svg(
         ly = cy + rp * math.sin(diag_ang)
         if 24 <= lx <= W - 36 and 20 <= ly <= H - 20:
             pill_w = 42.0 if rk < 10 else 48.0
+            fixed_obstacles.append((lx - pill_w / 2.0, ly - 10.0, lx + pill_w / 2.0, ly + 10.0))
             parts.append(
                 f'<rect x="{lx - pill_w / 2:.1f}" y="{ly - 10:.1f}" width="{pill_w:.1f}" height="20" rx="10" ry="10" fill="#6E6E6E" stroke="#FFFFFF" stroke-width="1.2"/>'
                 f'<text x="{lx:.1f}" y="{ly + 4.2:.1f}" text-anchor="middle" class="ring-label">{rk:.0f}km</text>'
@@ -1833,7 +2423,7 @@ def export_illustrator_svg(
         parts.append('    </g>')
     parts.append('  </g>')
 
-    # Layer 3: 자재별 아이콘 + Layer 4: 기호 라벨 준비
+    # 좌표 매핑 및 라벨 레이아웃 계산 (지시선 최소화형)
     by_cat: Dict[str, List[Tuple[MaterialSource, str, float, float]]] = {}
     for s in sorted(sources, key=_source_sort_distance):
         px, py = to_canvas(s.lat, s.lng)
@@ -1841,68 +2431,9 @@ def export_illustrator_svg(
             code = code_map.get(id(s), "")
             by_cat.setdefault(s.category, []).append((s, code, px, py))
 
-    parts.append('  <g id="03_자재별_아이콘">')
     ordered_cats = [c for c in REPORT_CATEGORY_ORDER if c in by_cat] + [
         c for c in by_cat.keys() if c not in REPORT_CATEGORY_ORDER
     ]
-    for cat in ordered_cats:
-        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
-        parts.append(f'    <g id="아이콘_{safe_cat_id}">')
-        for s, code, px, py in by_cat[cat]:
-            safe_id = xml_esc(re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", f"{code}_{s.name}"))
-            parts.append(f'      <g id="{safe_id}">{_svg_symbol_markup(cat, px, py, size=7.8, fill="#555555")}</g>')
-        parts.append('    </g>')
-    parts.append('  </g>')
-
-    # Layer 4: 기호 라벨 (흰색 둥근 박스 + 지시선, 겹침 방지 배치)
-    parts.append('  <g id="04_기호_라벨">')
-    placed_boxes: List[Tuple[float, float, float, float]] = []
-    candidate_offsets = [
-        (16, -16), (16, 14), (-58, -16), (-58, 14),
-        (22, -32), (-62, -32), (22, 28), (-62, 28),
-        (0, -34), (0, 32), (34, 0), (-74, 0),
-    ]
-    for cat in ordered_cats:
-        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
-        parts.append(f'    <g id="라벨_{safe_cat_id}">')
-        for s, code, px, py in by_cat[cat]:
-            if not code:
-                continue
-            bw = max(38.0, len(code) * 7.5 + 12.0)
-            bh = 18.0
-            chosen_x, chosen_y = px + 16.0, py - 16.0
-            for ox, oy in candidate_offsets:
-                bx = max(8.0, min(W - bw - 8.0, px + ox))
-                by = max(8.0, min(H - bh - 8.0, py + oy - bh / 2.0))
-                overlap = False
-                for pb in placed_boxes:
-                    if not (bx + bw + 2 < pb[0] or bx > pb[2] + 2 or by + bh + 2 < pb[1] or by > pb[3] + 2):
-                        overlap = True
-                        break
-                if not overlap:
-                    chosen_x, chosen_y = bx, by
-                    break
-            placed_boxes.append((chosen_x, chosen_y, chosen_x + bw, chosen_y + bh))
-            lx_end = chosen_x if chosen_x > px else (chosen_x + bw)
-            ly_end = chosen_y + bh / 2.0
-            parts.append(
-                f'      <g id="라벨_{xml_esc(code)}">'
-                f'<line x1="{px:.1f}" y1="{py:.1f}" x2="{lx_end:.1f}" y2="{ly_end:.1f}" stroke="#444444" stroke-width="1.0"/>'
-                f'<rect x="{chosen_x:.1f}" y="{chosen_y:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="4" ry="4" fill="#FFFFFF" stroke="#555555" stroke-width="1.1"/>'
-                f'<text x="{chosen_x + bw / 2:.1f}" y="{chosen_y + 13.0:.1f}" text-anchor="middle" class="code-label">{xml_esc(code)}</text>'
-                f'</g>'
-            )
-        parts.append('    </g>')
-    parts.append('  </g>')
-
-    # Layer 5: 현장 위치 + 좌하단 범례 박스 (재료원 조사.ai 스타일)
-    parts.append('  <g id="05_현장_및_범례">')
-    parts.append(
-        f'    <g id="현장위치">'
-        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="12" fill="#DC2626" fill-opacity="0.22" stroke="#DC2626" stroke-width="1.8"/>'
-        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.6"/>'
-        f'</g>'
-    )
 
     legend_cats = ordered_cats if ordered_cats else ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
     leg_w = 138.0
@@ -1911,6 +2442,97 @@ def export_illustrator_svg(
     leg_h = leg_header_h + len(legend_cats) * leg_row_h + 6.0
     leg_x = 18.0
     leg_y = H - leg_h - 18.0
+    fixed_obstacles.append((leg_x - 8.0, leg_y - 8.0, leg_x + leg_w + 8.0, leg_y + leg_h + 8.0))
+    fixed_obstacles.append((cx - 16.0, cy - 16.0, cx + 16.0, cy + 16.0))
+
+    icon_r = 7.0
+    label_entries: List[Dict[str, Any]] = []
+    for cat in ordered_cats:
+        for s, code, px, py in by_cat[cat]:
+            if not code:
+                continue
+            bw = max(36.0, len(code) * 6.8 + 10.0)
+            bh = 16.5
+            label_entries.append({
+                "id_key": id(s),
+                "cat": cat,
+                "code": code,
+                "px": px,
+                "py": py,
+                "bw": bw,
+                "bh": bh,
+            })
+
+    layout_items = _compute_clean_label_layout(
+        label_entries,
+        canvas_w=float(W),
+        canvas_h=float(H),
+        center_x=cx,
+        center_y=cy,
+        fixed_obstacles=fixed_obstacles,
+        icon_r=icon_r,
+        margin=10.0,
+        box_pad=2.8,
+    )
+    layout_by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    for item in layout_items:
+        layout_by_cat.setdefault(item["cat"], []).append(item)
+
+    # Layer 3: 지시선 (자재별 그룹, 필요한 밀집 구간만)
+    parts.append('  <g id="03_지시선">')
+    for cat in ordered_cats:
+        cat_leaders = [it for it in layout_by_cat.get(cat, []) if it["needs_leader"] and len(it["polyline"]) >= 2]
+        if not cat_leaders:
+            continue
+        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
+        parts.append(f'    <g id="지시선_{safe_cat_id}">')
+        for it in cat_leaders:
+            pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in it["polyline"])
+            parts.append(
+                f'      <polyline id="지시선_{xml_esc(it["code"])}" points="{pts_str}" fill="none" stroke="#525252" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"/>'
+            )
+        parts.append('    </g>')
+    parts.append('  </g>')
+
+    # Layer 4: 자재별 아이콘
+    parts.append('  <g id="04_자재별_아이콘">')
+    for cat in ordered_cats:
+        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
+        parts.append(f'    <g id="아이콘_{safe_cat_id}">')
+        for s, code, px, py in by_cat[cat]:
+            safe_id = xml_esc(re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", f"{code}_{s.name}"))
+            parts.append(f'      <g id="{safe_id}">{_svg_symbol_markup(cat, px, py, size=icon_r, fill="#555555")}</g>')
+        parts.append('    </g>')
+    parts.append('  </g>')
+
+    # Layer 5: 기호 라벨 (자재별 그룹)
+    parts.append('  <g id="05_기호_라벨">')
+    for cat in ordered_cats:
+        cat_labels = layout_by_cat.get(cat, [])
+        if not cat_labels:
+            continue
+        safe_cat_id = re.sub(r"[^0-9a-zA-Z가-힣_]", "_", cat)
+        parts.append(f'    <g id="라벨_{safe_cat_id}">')
+        for it in cat_labels:
+            bx, by, bw, bh = it["bx"], it["by"], it["bw"], it["bh"]
+            code = it["code"]
+            parts.append(
+                f'      <g id="라벨_{xml_esc(code)}">'
+                f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="3.5" ry="3.5" fill="#FFFFFF" stroke="#595959" stroke-width="0.9"/>'
+                f'<text x="{bx + bw / 2.0:.1f}" y="{by + 11.8:.1f}" text-anchor="middle" class="code-label">{xml_esc(code)}</text>'
+                f'</g>'
+            )
+        parts.append('    </g>')
+    parts.append('  </g>')
+
+    # Layer 6: 현장 위치 + 좌하단 범례 박스 (재료원 조사.ai 스타일)
+    parts.append('  <g id="06_현장_및_범례">')
+    parts.append(
+        f'    <g id="현장위치">'
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="12" fill="#DC2626" fill-opacity="0.22" stroke="#DC2626" stroke-width="1.8"/>'
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.6"/>'
+        f'</g>'
+    )
 
     parts.append('    <g id="범례">')
     parts.append(
@@ -2074,9 +2696,9 @@ def export_illustrator_ai(
     """
     업로드하신 '###울산함양 샘플.ai' 아트보드 크기(1536.62 x 841.89 pt)와 '재료원 조사.ai' 기호 양식을 반영한
     Adobe Illustrator 레이어 분리형 벡터 파일(.ai)을 생성합니다.
-    - 5개 독립 레이어(OCG): 01_배경지도, 02_반경원, 03_자재별_아이콘, 04_기호_라벨, 05_현장_및_범례
+    - 독립 OCG 레이어: 01_배경지도, 02_반경원, 03_지시선_{자재}, 04_아이콘_{자재}, 05_라벨_{자재}, 06_현장_및_범례
     - 무료 공개 지도 타일(ArcGIS/OSM) 빽판 자동 삽입 (API KEY 워터마크 없음)
-    - 넓은 아트보드 + 나선형 겹침 방지 알고리즘으로 다수 업체 라벨도 깔끔하게 분산 배치
+    - 지시선 최소화형: 여유 구간은 아이콘 바로 옆에 선 없이 배치하고, 밀집 구간만 비교차 45° 꺾은선 + 2-opt 교차 해제
     """
     import base64
     from io import BytesIO
@@ -2131,7 +2753,10 @@ def export_illustrator_ai(
     c.setTitle(f"{site_name} 재료원 조사 위치도")
     c.setAuthor("건설공사 재료원 기초조사 자동화")
 
+    layer_specs: List[Tuple[str, str]] = []
+
     # Layer 1: 01_배경지도
+    layer_specs.append(("L1", "01_배경지도"))
     c._code.append("/OC /L1 BDC")
     c.saveState()
     c.setFillColorRGB(0.95, 0.94, 0.92)
@@ -2146,6 +2771,7 @@ def export_illustrator_ai(
     c._code.append("EMC")
 
     # Layer 2: 02_반경원
+    layer_specs.append(("L2", "02_반경원"))
     c._code.append("/OC /L2 BDC")
     step_val = 5.0 if r_km <= 20.0 else 10.0
     ring_steps: List[float] = []
@@ -2155,7 +2781,7 @@ def export_illustrator_ai(
         cur_r += step_val
     ring_steps.append(r_km)
 
-    placed_boxes: List[Tuple[float, float, float, float]] = []
+    fixed_obstacles: List[Tuple[float, float, float, float]] = []
     diag_ang = math.radians(-32.0)
     for rk in ring_steps:
         rp = (rk * 1000.0 / m_per_px) * scale_x
@@ -2174,7 +2800,7 @@ def export_illustrator_ai(
         if 30 <= lx <= W_PT - 40 and 20 <= ly <= H_PT - 20:
             pill_w = 46.0 if rk < 10 else 52.0
             pill_h = 20.0
-            placed_boxes.append((lx - pill_w / 2.0, ly - pill_h / 2.0, lx + pill_w / 2.0, ly + pill_h / 2.0))
+            fixed_obstacles.append((lx - pill_w / 2.0, ly - pill_h / 2.0, lx + pill_w / 2.0, ly + pill_h / 2.0))
             c.saveState()
             c.setFillColorRGB(0.40, 0.40, 0.40)
             c.setStrokeColorRGB(1.0, 1.0, 1.0)
@@ -2192,13 +2818,12 @@ def export_illustrator_ai(
         px, py = to_pdf_pt(s.lat, s.lng)
         if 20 <= px <= W_PT - 20 and 20 <= py <= H_PT - 20:
             by_cat.setdefault(s.category, []).append((s, code_map.get(id(s), ""), px, py))
-            placed_boxes.append((px - 8.5, py - 8.5, px + 8.5, py + 8.5))
 
     ordered_cats = [cat for cat in REPORT_CATEGORY_ORDER if cat in by_cat] + [
         cat for cat in by_cat.keys() if cat not in REPORT_CATEGORY_ORDER
     ]
 
-    # 범례 영역도 라벨 배치 금지 구역에 미리 등록
+    # 범례 영역 및 현장 마커를 라벨 배치 금지 구역에 등록
     legend_cats = ordered_cats if ordered_cats else ["레미콘", "아스콘", "석산골재", "골재", "순환골재"]
     leg_w = 152.0
     leg_hdr_h = 28.0
@@ -2206,62 +2831,99 @@ def export_illustrator_ai(
     leg_h = leg_hdr_h + len(legend_cats) * leg_row_h + 8.0
     leg_x = 24.0
     leg_y = 24.0
-    placed_boxes.append((leg_x - 8, leg_y - 8, leg_x + leg_w + 8, leg_y + leg_h + 8))
-    placed_boxes.append((CX - 16, CY - 16, CX + 16, CY + 16))
+    fixed_obstacles.append((leg_x - 8.0, leg_y - 8.0, leg_x + leg_w + 8.0, leg_y + leg_h + 8.0))
+    fixed_obstacles.append((CX - 16.0, CY - 16.0, CX + 16.0, CY + 16.0))
 
-    # Layer 3: 03_자재별_아이콘
-    c._code.append("/OC /L3 BDC")
-    for cat in ordered_cats:
-        for s, code, px, py in by_cat[cat]:
-            _draw_pdf_symbol(c, cat, px, py, size=7.2)
-    c._code.append("EMC")
-
-    # Layer 4: 04_기호_라벨 (나선형 겹침 방지 배치)
-    c._code.append("/OC /L4 BDC")
-    spiral_offsets: List[Tuple[float, float]] = []
-    for dist in (22.0, 38.0, 56.0, 76.0, 98.0, 122.0):
-        for deg in (25, -25, 155, -155, 60, -60, 120, -120, 0, 180, 90, -90):
-            rad = math.radians(deg)
-            spiral_offsets.append((dist * math.cos(rad), dist * math.sin(rad)))
-
+    icon_r = 6.5
+    label_entries: List[Dict[str, Any]] = []
     for cat in ordered_cats:
         for s, code, px, py in by_cat[cat]:
             if not code:
                 continue
-            bw = max(42.0, len(code) * 7.2 + 12.0)
-            bh = 18.0
-            chosen_x, chosen_y = px + 18.0, py + 8.0
-            for ox, oy in spiral_offsets:
-                bx = max(12.0, min(W_PT - bw - 12.0, px + ox - (0.0 if ox >= 0 else bw)))
-                by = max(12.0, min(H_PT - bh - 12.0, py + oy - bh / 2.0))
-                overlap = False
-                for pb in placed_boxes:
-                    if not (bx + bw + 3.0 < pb[0] or bx > pb[2] + 3.0 or by + bh + 3.0 < pb[1] or by > pb[3] + 3.0):
-                        overlap = True
-                        break
-                if not overlap:
-                    chosen_x, chosen_y = bx, by
-                    break
-            placed_boxes.append((chosen_x, chosen_y, chosen_x + bw, chosen_y + bh))
-            lx_end = chosen_x if (chosen_x + bw / 2.0) >= px else (chosen_x + bw)
-            ly_end = chosen_y + bh / 2.0
+            bw = max(36.0, len(code) * 6.4 + 10.0)
+            bh = 16.0
+            label_entries.append({
+                "id_key": id(s),
+                "cat": cat,
+                "code": code,
+                "px": px,
+                "py": py,
+                "bw": bw,
+                "bh": bh,
+            })
 
+    layout_items = _compute_clean_label_layout(
+        label_entries,
+        canvas_w=W_PT,
+        canvas_h=H_PT,
+        center_x=CX,
+        center_y=CY,
+        fixed_obstacles=fixed_obstacles,
+        icon_r=icon_r,
+        margin=10.0,
+        box_pad=2.8,
+    )
+    layout_by_cat: Dict[str, List[Dict[str, Any]]] = {}
+    for item in layout_items:
+        layout_by_cat.setdefault(item["cat"], []).append(item)
+
+    # Layer 3: 03_지시선_{자재} (지시선이 필요한 밀집 구간만 자재별 분리 생성)
+    for idx, cat in enumerate(ordered_cats, start=1):
+        cat_leaders = [it for it in layout_by_cat.get(cat, []) if it["needs_leader"] and len(it["polyline"]) >= 2]
+        if not cat_leaders:
+            continue
+        tag = f"L3_{idx}"
+        layer_specs.append((tag, f"03_지시선_{cat}"))
+        c._code.append(f"/OC /{tag} BDC")
+        c.saveState()
+        c.setStrokeColorRGB(0.32, 0.32, 0.32)
+        c.setLineWidth(0.75)
+        c.setLineCap(1)
+        c.setLineJoin(1)
+        for it in cat_leaders:
+            pts = it["polyline"]
+            p = c.beginPath()
+            p.moveTo(pts[0][0], pts[0][1])
+            for x, y in pts[1:]:
+                p.lineTo(x, y)
+            c.drawPath(p, stroke=1, fill=0)
+        c.restoreState()
+        c._code.append("EMC")
+
+    # Layer 4: 04_아이콘_{자재}
+    for idx, cat in enumerate(ordered_cats, start=1):
+        tag = f"L4_{idx}"
+        layer_specs.append((tag, f"04_아이콘_{cat}"))
+        c._code.append(f"/OC /{tag} BDC")
+        for s, code, px, py in by_cat[cat]:
+            _draw_pdf_symbol(c, cat, px, py, size=icon_r)
+        c._code.append("EMC")
+
+    # Layer 5: 05_라벨_{자재}
+    for idx, cat in enumerate(ordered_cats, start=1):
+        cat_labels = layout_by_cat.get(cat, [])
+        if not cat_labels:
+            continue
+        tag = f"L5_{idx}"
+        layer_specs.append((tag, f"05_라벨_{cat}"))
+        c._code.append(f"/OC /{tag} BDC")
+        for it in cat_labels:
+            bx, by, bw, bh = it["bx"], it["by"], it["bw"], it["bh"]
+            code = it["code"]
             c.saveState()
-            c.setStrokeColorRGB(0.25, 0.25, 0.25)
-            c.setLineWidth(1.0)
-            c.line(px, py, lx_end, ly_end)
             c.setFillColorRGB(1.0, 1.0, 1.0)
-            c.setStrokeColorRGB(0.30, 0.30, 0.30)
-            c.setLineWidth(1.1)
-            c.roundRect(chosen_x, chosen_y, bw, bh, 4.0, stroke=1, fill=1)
+            c.setStrokeColorRGB(0.35, 0.35, 0.35)
+            c.setLineWidth(0.85)
+            c.roundRect(bx, by, bw, bh, 3.5, stroke=1, fill=1)
             c.setFillColorRGB(0.10, 0.10, 0.10)
-            c.setFont(code_font, 10.0)
-            c.drawCentredString(chosen_x + bw / 2.0, chosen_y + 5.2, code)
+            c.setFont(code_font, 9.0)
+            c.drawCentredString(bx + bw / 2.0, by + 4.8, code)
             c.restoreState()
-    c._code.append("EMC")
+        c._code.append("EMC")
 
-    # Layer 5: 05_현장_및_범례
-    c._code.append("/OC /L5 BDC")
+    # Layer 6: 06_현장_및_범례
+    layer_specs.append(("L6", "06_현장_및_범례"))
+    c._code.append("/OC /L6 BDC")
     c.saveState()
     c.setFillColorRGB(0.86, 0.15, 0.15)
     c.setStrokeColorRGB(0.86, 0.15, 0.15)
@@ -2294,16 +2956,7 @@ def export_illustrator_ai(
     c.showPage()
     c.save()
 
-    _add_ocg_layers_to_pdf(
-        out_path,
-        [
-            ("L1", "01_배경지도"),
-            ("L2", "02_반경원"),
-            ("L3", "03_자재별_아이콘"),
-            ("L4", "04_기호_라벨"),
-            ("L5", "05_현장_및_범례"),
-        ],
-    )
+    _add_ocg_layers_to_pdf(out_path, layer_specs)
     return out_path
 
 
