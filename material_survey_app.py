@@ -145,6 +145,12 @@ def find_bundled_db_file(stem: str) -> Path | None:
     return None
 
 
+@st.cache_data(show_spinner=False)
+def _load_agris_gather_df(path_str: str) -> pd.DataFrame:
+    df = pd.read_csv(path_str, dtype=str).fillna("")
+    return df
+
+
 def save_uploaded_to_temp(uploaded_file) -> Path:
     suffix = Path(uploaded_file.name).suffix or ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -262,6 +268,7 @@ def run_survey_pipeline(
     public_csv_only: bool,
     extra_data_files: List | None,
     bundled_agris_path: Path | None,
+    bundled_agris_gather_path: Path | None,
     bundled_ascon_path: Path | None,
     bundled_remicon_path: Path | None,
     bundled_tocycle_path: Path | None,
@@ -405,6 +412,16 @@ def run_survey_pipeline(
                 filtered_out_count += ag_excl
                 st.write(f"→ 골재정보시스템 내장 DB 현장·공장 {len(ag_items)}개소 반영 (사무실 {ag_excl}건 제외)")
                 all_sources.extend(ag_items)
+
+            if "agris" not in uploaded_kinds and bundled_agris_gather_path is not None and bundled_agris_gather_path.exists():
+                ag2_items, ag2_excl = load_agris_file(
+                    bundled_agris_gather_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
+                )
+                ag2_items = [x for x in ag2_items if x.category in selected_categories]
+                agris_count += len(ag2_items)
+                filtered_out_count += ag2_excl
+                st.write(f"→ AGRIS 전국 골재채취업체 내장 DB {len(ag2_items)}개소 반영 (사무실 {ag2_excl}건 제외)")
+                all_sources.extend(ag2_items)
 
             if "tocycle" not in uploaded_kinds and bundled_tocycle_path is not None and bundled_tocycle_path.exists():
                 tc_items, tc_excl = load_tocycle_file(
@@ -562,6 +579,9 @@ with st.sidebar:
     bundled_agris_path = find_bundled_db_file("agris_db")
     if bundled_agris_path is not None:
         st.success(f"골재정보시스템 내장 DB 자동 연결됨 ({bundled_agris_path.name})")
+    bundled_agris_gather_path = find_bundled_db_file("agris_gather_db")
+    if bundled_agris_gather_path is not None:
+        st.success(f"AGRIS 전국 골재채취업체 내장 DB 자동 연결됨 ({bundled_agris_gather_path.name})")
     bundled_remicon_path = find_bundled_db_file("remicon_db")
     if bundled_remicon_path is not None:
         st.success(f"전국등록공장 레미콘 내장 DB 자동 연결됨 ({bundled_remicon_path.name})")
@@ -578,7 +598,7 @@ with st.sidebar:
         accept_multiple_files=True,
         help="골재정보시스템(AGRIS), 토싸이클(TOCYCLE), 토석채취허가업체, 전국등록공장현황 파일을 한 칸에 여러 개 올릴 수 있습니다. 파일 형식을 자동으로 판별해 반영합니다.",
     )
-    has_any_db = bool(extra_data_files) or any([bundled_agris_path, bundled_ascon_path, bundled_remicon_path, bundled_tocycle_path])
+    has_any_db = bool(extra_data_files) or any([bundled_agris_path, bundled_agris_gather_path, bundled_ascon_path, bundled_remicon_path, bundled_tocycle_path])
     public_csv_only = st.checkbox(
         "추가·내장 데이터만 단독 조회 (카카오맵 제외)",
         value=False,
@@ -589,9 +609,13 @@ with st.sidebar:
 
 
 st.title("🏗️ 건설공사 재료원 기초조사 자동화")
-st.caption("공식 내장 DB(레미콘·아스콘·골재) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v24 적용됨]")
+st.caption("공식 내장 DB(레미콘·아스콘·골재·AGRIS 전국 골재채취업체) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v25 적용됨]")
 
-main_tab_survey, main_tab_archive = st.tabs(["🔍 재료원 조사 결과", "🗂️ 저장된 프로젝트 관리"])
+main_tab_survey, main_tab_agris, main_tab_archive = st.tabs([
+    "🔍 재료원 조사 결과",
+    "🪨 전국 골재업체 현황 (AGRIS)",
+    "🗂️ 저장된 프로젝트 관리",
+])
 
 if run_clicked:
     if not api_key.strip():
@@ -615,6 +639,7 @@ if run_clicked:
                 public_csv_only=public_csv_only,
                 extra_data_files=extra_data_files,
                 bundled_agris_path=bundled_agris_path,
+                bundled_agris_gather_path=bundled_agris_gather_path,
                 bundled_ascon_path=bundled_ascon_path,
                 bundled_remicon_path=bundled_remicon_path,
                 bundled_tocycle_path=bundled_tocycle_path,
@@ -851,3 +876,69 @@ with main_tab_archive:
                         remaining = [p for p in saved_projects if p.get("id") != proj.get("id")]
                         _write_saved_projects(remaining)
                         st.rerun()
+
+with main_tab_agris:
+    st.subheader("🪨 전국 골재채취업체 현황 (AGRIS 골재자원정보시스템)")
+    st.caption("출처: AGRIS 골재자원정보시스템(agris.go.kr) 전국 등록 골재채취업체 전체 DB · 재료원 기초조사 실행 시 반경 내 업체가 자동으로 반영됩니다.")
+
+    if bundled_agris_gather_path is None or not bundled_agris_gather_path.exists():
+        st.warning("AGRIS 전국 골재채취업체 내장 DB(`agris_gather_db.csv`)를 찾을 수 없습니다.")
+    else:
+        agris_df = _load_agris_gather_df(str(bundled_agris_gather_path))
+        sido_list = ["전국(전체)"] + sorted([s for s in agris_df["시도"].unique().tolist() if s])
+
+        f_col1, f_col2, f_col3 = st.columns([1.4, 2.4, 1.2])
+        with f_col1:
+            sel_sido = st.selectbox("시/도 선택", options=sido_list, index=0, key="agris_sido_filter")
+        with f_col2:
+            agris_q = st.text_input(
+                "업체명 · 대표자 · 주소 검색",
+                placeholder="예: 삼표, 천안, 쇄석, 대표자명 등",
+                key="agris_search_q",
+            )
+        with f_col3:
+            st.write("")
+            agris_view_df = agris_df.copy()
+            if sel_sido != "전국(전체)":
+                agris_view_df = agris_view_df[agris_view_df["시도"] == sel_sido]
+            if agris_q.strip():
+                q_low = agris_q.strip().lower()
+                mask = (
+                    agris_view_df["업체명"].str.lower().str.contains(q_low, regex=False, na=False)
+                    | agris_view_df["대표자"].str.lower().str.contains(q_low, regex=False, na=False)
+                    | agris_view_df["주소"].str.lower().str.contains(q_low, regex=False, na=False)
+                    | agris_view_df["전화번호"].str.lower().str.contains(q_low, regex=False, na=False)
+                )
+                agris_view_df = agris_view_df[mask]
+
+            csv_download_bytes = agris_view_df.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label=f"⬇️ 목록 다운로드 (.csv) · {len(agris_view_df):,}건",
+                data=csv_download_bytes,
+                file_name=f"AGRIS_전국골재채취업체_{sel_sido}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+        m_c1, m_c2, m_c3 = st.columns(3)
+        m_c1.metric("전국 총 등록업체", f"{len(agris_df):,}개소")
+        m_c2.metric("현재 조회 결과", f"{len(agris_view_df):,}개소")
+        m_c3.metric("등록 시/도", f"{len(sido_list) - 1}개 지역")
+
+        display_cols = [c for c in ["시도", "업체명", "대표자", "업체형태", "주소", "전화번호", "팩스"] if c in agris_view_df.columns]
+        display_df = agris_view_df[display_cols].copy()
+        display_df["카카오맵"] = [
+            f"https://map.kakao.com/link/search/{quote((str(nm) + ' ' + str(ad)).strip())}"
+            if (str(nm).strip() or str(ad).strip()) else None
+            for nm, ad in zip(agris_view_df["업체명"], agris_view_df["주소"])
+        ]
+
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True,
+            height=540,
+            column_config={
+                "카카오맵": st.column_config.LinkColumn("카카오맵", display_text="지도검색"),
+            },
+        )
