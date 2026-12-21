@@ -37,7 +37,6 @@ from material_source_survey import (
     fetch_krmc_remicon_sources,
     haversine_km,
     is_noise_place,
-    is_tocycle_valid_site,
     load_factory_csv,
     load_quarry_csv,
     load_agris_file,
@@ -146,11 +145,6 @@ def find_bundled_db_file(stem: str) -> Path | None:
     return None
 
 
-@st.cache_data(show_spinner=False)
-def _load_tocycle_db_df(path_str: str) -> pd.DataFrame:
-    return pd.read_csv(path_str, dtype=str).fillna("")
-
-
 def save_uploaded_to_temp(uploaded_file) -> Path:
     suffix = Path(uploaded_file.name).suffix or ".csv"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -186,7 +180,9 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
     site_lat = float(proj.get("site_lat", 0.0))
     site_lng = float(proj.get("site_lng", 0.0))
     radius_km = float(proj.get("radius_km", 30.0))
-    selected_categories = proj.get("selected_categories") or list(MATERIAL_CATEGORIES.keys())
+    raw_selected = proj.get("selected_categories") or list(MATERIAL_CATEGORIES.keys())
+    selected_categories = [c for c in raw_selected if c in MATERIAL_CATEGORIES] or list(MATERIAL_CATEGORIES.keys())
+    sources = [s for s in sources if s.category in MATERIAL_CATEGORIES]
 
     safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", proj.get("project_name") or site_name)
     excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
@@ -549,7 +545,7 @@ with st.sidebar:
 
     st.divider()
     filter_label = st.radio(
-        "제조공장·처리장·사토/토취장 필터 강도",
+        "제조공장·처리장 필터 강도",
         options=list(FILTER_MODE_LABELS.keys()),
         index=0,
     )
@@ -595,13 +591,9 @@ with st.sidebar:
 
 
 st.title("🏗️ 건설공사 재료원 기초조사 자동화")
-st.caption("공식 내장 DB(레미콘·아스콘·골재·토석정보공유시스템 사토/토취장) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v25 적용됨]")
+st.caption("공식 내장 DB(레미콘·아스콘·골재·토석정보공유시스템) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v26 적용됨]")
 
-main_tab_survey, main_tab_tocycle, main_tab_archive = st.tabs([
-    "🔍 재료원 조사 결과",
-    "🪨 전국 골재·사토·토취장 (TOCYCLE)",
-    "🗂️ 저장된 프로젝트 관리",
-])
+main_tab_survey, main_tab_archive = st.tabs(["🔍 재료원 조사 결과", "🗂️ 저장된 프로젝트 관리"])
 
 if run_clicked:
     if not api_key.strip():
@@ -861,88 +853,3 @@ with main_tab_archive:
                         remaining = [p for p in saved_projects if p.get("id") != proj.get("id")]
                         _write_saved_projects(remaining)
                         st.rerun()
-
-with main_tab_tocycle:
-    st.subheader("🪨 전국 골재생산공장 · 순환골재 · 사토장 · 토취장 현황 (TOCYCLE)")
-    st.caption("출처: 토석정보공유시스템(tocycle.com) 공식 등록현황자료(2026년 11월) · 재료원 기초조사 실행 시 반경 내 골재생산공장·사토장(흙 반입)·토취장(흙 반출/공급)이 자동 반영됩니다.")
-
-    if bundled_tocycle_path is None or not bundled_tocycle_path.exists():
-        st.warning("토석정보공유시스템 내장 DB(`tocycle_db.csv`)를 찾을 수 없습니다.")
-    else:
-        tc_df = _load_tocycle_db_df(str(bundled_tocycle_path))
-
-        only_real_plants = st.checkbox(
-            "🏭 실제 골재생산공장(크라샤·쇄석·파쇄)·사토장·토취장만 보기 (사무실·상가·일반건설사 제외)",
-            value=True,
-            key="tocycle_only_plants_chk",
-            help="체크하면 사무실·상가·건설·엔지니어링·운송사를 제외하고 실제 골재생산공장, 순환골재공장, 등록 사토장(흙 반입), 등록 토취장(흙 반출)만 표시합니다.",
-        )
-
-        tc_base_df = tc_df.copy()
-        if only_real_plants:
-            valid_mask = [
-                is_tocycle_valid_site(gb, nm, ad, filter_mode="strict")
-                for gb, nm, ad in zip(tc_base_df["구분"], tc_base_df["업체명"], tc_base_df["주소"])
-            ]
-            tc_base_df = tc_base_df[valid_mask]
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("골재생산공장", f"{(tc_base_df['구분'] == '골재업체').sum():,}개소")
-        m2.metric("순환골재공장", f"{(tc_base_df['구분'] == '순환골재').sum():,}개소")
-        m3.metric("사토장 (흙 반입)", f"{(tc_base_df['구분'] == '사토장').sum():,}개소")
-        m4.metric("토취장 (흙 반출)", f"{(tc_base_df['구분'] == '토취장').sum():,}개소")
-
-        f_c1, f_c2, f_c3 = st.columns([1.3, 2.5, 1.2])
-        with f_c1:
-            sel_gubun = st.selectbox(
-                "구분 선택",
-                options=["전체", "골재업체", "순환골재", "사토장", "토취장"],
-                index=0,
-                key="tocycle_gubun_filter",
-            )
-        with f_c2:
-            tc_q = st.text_input(
-                "지역 · 업체명 · 주소 검색",
-                placeholder="예: 충남, 천안, 파주, 쇄석, 골재, 사토 등",
-                key="tocycle_search_q",
-            )
-        with f_c3:
-            st.write("")
-            tc_view_df = tc_base_df.copy()
-            if sel_gubun != "전체":
-                tc_view_df = tc_view_df[tc_view_df["구분"] == sel_gubun]
-            if tc_q.strip():
-                q_low = tc_q.strip().lower()
-                mask = (
-                    tc_view_df["업체명"].str.lower().str.contains(q_low, regex=False, na=False)
-                    | tc_view_df["주소"].str.lower().str.contains(q_low, regex=False, na=False)
-                    | tc_view_df["비고"].str.lower().str.contains(q_low, regex=False, na=False)
-                )
-                tc_view_df = tc_view_df[mask]
-
-            tc_csv_bytes = tc_view_df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                label=f"⬇️ 목록 다운로드 (.csv) · {len(tc_view_df):,}건",
-                data=tc_csv_bytes,
-                file_name=f"TOCYCLE_전국현황_{sel_gubun}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-
-        disp_cols = [c for c in ["구분", "업체명", "대표자", "주소", "비고"] if c in tc_view_df.columns]
-        disp_df = tc_view_df[disp_cols].copy()
-        disp_df["카카오맵"] = [
-            f"https://map.kakao.com/link/search/{quote((str(nm) + ' ' + str(ad)).strip())}"
-            if (str(nm).strip() or str(ad).strip()) else None
-            for nm, ad in zip(tc_view_df["업체명"], tc_view_df["주소"])
-        ]
-
-        st.dataframe(
-            disp_df,
-            use_container_width=True,
-            hide_index=True,
-            height=540,
-            column_config={
-                "카카오맵": st.column_config.LinkColumn("카카오맵", display_text="지도검색"),
-            },
-        )

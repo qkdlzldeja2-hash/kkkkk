@@ -93,22 +93,6 @@ MATERIAL_CATEGORIES: Dict[str, Dict[str, Any]] = {
         "max_good_km": 35.0,
         "max_warn_km": 55.0,
     },
-    "사토장": {
-        "keywords": ["사토장", "토사반입장", "사토처리장", "성토장"],
-        "factory_terms": ["사토장", "토사반입"],
-        "color": "#16A085",
-        "folium_color": "cadetblue",
-        "max_good_km": 25.0,
-        "max_warn_km": 45.0,
-    },
-    "토취장": {
-        "keywords": ["토취장", "토사채취장", "마사토", "성토재"],
-        "factory_terms": ["토취장", "토사채취", "마사토"],
-        "color": "#D35400",
-        "folium_color": "lightred",
-        "max_good_km": 25.0,
-        "max_warn_km": 45.0,
-    },
 }
 
 EXCLUDE_GENERAL_KEYWORDS = [
