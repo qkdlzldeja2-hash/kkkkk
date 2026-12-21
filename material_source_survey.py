@@ -253,6 +253,8 @@ class MaterialSource:
     drive_min: Optional[float] = None
     feasibility: str = "확인필요"
     extra_note: str = ""
+    hourly_capacity_m3: Optional[float] = None
+    mixer_trucks: Optional[int] = None
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -1481,9 +1483,157 @@ def deduplicate_sources(items: List[MaterialSource]) -> List[MaterialSource]:
                 matched.permit_area_m2 = item.permit_area_m2
             if matched.permit_volume is None and item.permit_volume is not None:
                 matched.permit_volume = item.permit_volume
+            if matched.hourly_capacity_m3 is None and item.hourly_capacity_m3 is not None:
+                matched.hourly_capacity_m3 = item.hourly_capacity_m3
+            if matched.mixer_trucks is None and item.mixer_trucks is not None:
+                matched.mixer_trucks = item.mixer_trucks
             if not matched.extra_note and item.extra_note:
                 matched.extra_note = item.extra_note
     return merged
+
+
+def _normalize_phone_digits(phone: str) -> str:
+    digits = re.sub(r"[^0-9]", "", str(phone or ""))
+    return digits if len(digits) >= 8 else ""
+
+
+def _strip_remicon_suffix(norm_name: str) -> str:
+    s = re.sub(r"(제?\d+공장|공장|본사|지점|사업장|사업소)$", "", norm_name)
+    return s or norm_name
+
+
+def _extract_addr_tokens(addr: str) -> List[str]:
+    clean = re.sub(r"\([^)]*\)", " ", str(addr or ""))
+    tokens = [t for t in re.split(r"[\s,]+", clean) if len(t) >= 2]
+    return tokens
+
+
+def enrich_remicon_capacities(
+    sources: List[MaterialSource],
+    capacity_csv_path: str | Path | None,
+) -> int:
+    """
+    한국레미콘공업협회(KRMCA) 공식 시간당 생산능력 DB(remicon_capacity_db.csv)를 매칭하여
+    레미콘 공장의 시간당 생산능력(m³/hr) 및 믹서트럭 보유대수를 자동 보강합니다.
+    반환값: 생산능력 정보가 매칭된 레미콘 공장 수
+    """
+    if capacity_csv_path is None:
+        return 0
+    cap_path = Path(capacity_csv_path)
+    if not cap_path.exists():
+        return 0
+
+    try:
+        df = read_korean_csv(cap_path)
+    except Exception:
+        return 0
+    if df is None or df.empty:
+        return 0
+
+    col_name = pick_column(df, ["업체명", "회사명", "상호"])
+    col_addr = pick_column(df, ["주소", "소재지"])
+    col_phone = pick_column(df, ["전화번호", "연락처"])
+    col_cap = pick_column(df, ["시간당생산능력_m3_hr", "시간당생산능력", "생산능력"])
+    col_trk = pick_column(df, ["믹서트럭_대수", "믹서트럭", "트럭"])
+    if not col_name or not col_cap:
+        return 0
+
+    records: List[Dict[str, Any]] = []
+    by_phone: Dict[str, Dict[str, Any]] = {}
+    by_norm: Dict[str, List[Dict[str, Any]]] = {}
+    by_core: Dict[str, List[Dict[str, Any]]] = {}
+
+    for _, row in df.iterrows():
+        name = str(row.get(col_name) or "").strip()
+        if not name or name.lower() == "nan":
+            continue
+        cap_val = safe_float(row.get(col_cap))
+        trk_raw = safe_float(row.get(col_trk)) if col_trk else None
+        trk_val = int(round(trk_raw)) if trk_raw is not None else None
+        if cap_val is None and trk_val is None:
+            continue
+        addr = str(row.get(col_addr) or "").strip() if col_addr else ""
+        if addr.lower() == "nan":
+            addr = ""
+        phone = str(row.get(col_phone) or "").strip() if col_phone else ""
+        if phone.lower() == "nan":
+            phone = ""
+        norm = normalize_name(name)
+        core = _strip_remicon_suffix(norm)
+        rec = {
+            "name": name,
+            "norm": norm,
+            "core": core,
+            "addr": addr,
+            "tokens": set(_extract_addr_tokens(addr)),
+            "phone": phone,
+            "phone_digits": _normalize_phone_digits(phone),
+            "cap": cap_val,
+            "trucks": trk_val,
+        }
+        records.append(rec)
+        if rec["phone_digits"]:
+            by_phone[rec["phone_digits"]] = rec
+        if norm:
+            by_norm.setdefault(norm, []).append(rec)
+        if core:
+            by_core.setdefault(core, []).append(rec)
+
+    matched_count = 0
+    for s in sources:
+        if s.category != "레미콘":
+            continue
+        s_norm = normalize_name(s.name)
+        s_core = _strip_remicon_suffix(s_norm)
+        s_phone = _normalize_phone_digits(s.phone)
+        s_tokens = set(_extract_addr_tokens(s.address))
+
+        hit: Optional[Dict[str, Any]] = None
+        # 1) 전화번호 정확 일치
+        if s_phone and s_phone in by_phone:
+            hit = by_phone[s_phone]
+
+        # 2) 정규화 업체명 / 핵심명 일치 (다수 공장이 있는 대기업은 주소 토큰 겹침으로 정확 분기)
+        if hit is None:
+            cands = by_norm.get(s_norm) or by_core.get(s_core) or []
+            if len(cands) == 1:
+                hit = cands[0]
+            elif len(cands) > 1:
+                best_c = None
+                best_ov = 0
+                for c in cands:
+                    ov = len(s_tokens & c["tokens"])
+                    if ov > best_ov:
+                        best_ov = ov
+                        best_c = c
+                if best_c is not None and best_ov >= 2:
+                    hit = best_c
+
+        # 3) 부분 포함 업체명 + 주소 토큰 2개 이상 일치 (예: "(주)삼표산업 풍납공장" vs "삼표산업")
+        if hit is None and s_core and len(s_core) >= 2 and len(s_tokens) >= 2:
+            best_c = None
+            best_score = 0
+            for rec in records:
+                if not rec["core"] or len(rec["core"]) < 2:
+                    continue
+                if rec["core"] in s_core or s_core in rec["core"]:
+                    ov = len(s_tokens & rec["tokens"])
+                    if ov >= 2 and ov > best_score:
+                        best_score = ov
+                        best_c = rec
+            if best_c is not None:
+                hit = best_c
+
+        if hit is not None:
+            if hit["cap"] is not None:
+                s.hourly_capacity_m3 = hit["cap"]
+            if hit["trucks"] is not None:
+                s.mixer_trucks = hit["trucks"]
+            if not s.phone and hit["phone"]:
+                s.phone = hit["phone"]
+            matched_count += 1
+
+    return matched_count
 
 
 def evaluate_feasibility(item: MaterialSource) -> str:
@@ -1588,12 +1738,22 @@ def export_excel(
         "데이터 출처", "허가용도", "허가면적(㎡)", "허가량", "카카오맵", "비고",
     ]
     col_widths = [7, 26, 42, 16, 13, 14, 13, 18, 24, 18, 14, 14, 12, 26]
+    remicon_headers = [
+        "순위", "업체명", "주소", "전화번호",
+        "직선거리(km)", "실주행거리(km)", "소요시간(분)", "1차 판정",
+        "시간당생산능력(m³/hr)", "유효출하능력(80%)", "믹서트럭(대)",
+        "데이터 출처", "카카오맵", "비고",
+    ]
+    remicon_widths = [7, 26, 42, 16, 13, 14, 13, 18, 20, 18, 13, 24, 12, 26]
 
     for cat in MATERIAL_CATEGORIES.keys():
         ws = wb.create_sheet(title=cat)
         ws.freeze_panes = "A2"
+        is_rm = (cat == "레미콘")
+        cur_headers = remicon_headers if is_rm else detail_headers
+        cur_widths = remicon_widths if is_rm else col_widths
 
-        for c_idx, (text, width) in enumerate(zip(detail_headers, col_widths), start=1):
+        for c_idx, (text, width) in enumerate(zip(cur_headers, cur_widths), start=1):
             cell = ws.cell(row=1, column=c_idx, value=text)
             cell.fill = header_fill
             cell.font = header_font
@@ -1608,29 +1768,50 @@ def export_excel(
 
         for rank, item in enumerate(cat_items, start=1):
             r = rank + 1
-            values = [
-                rank,
-                item.name,
-                item.address,
-                item.phone,
-                item.straight_km,
-                item.drive_km,
-                item.drive_min,
-                item.feasibility,
-                item.source_type,
-                item.permit_purpose,
-                item.permit_area_m2,
-                item.permit_volume,
-                "지도보기" if (item.place_url or (item.lat and item.lng)) else "",
-                item.extra_note,
-            ]
+            if is_rm:
+                eff_cap = round(item.hourly_capacity_m3 * 0.8, 1) if item.hourly_capacity_m3 is not None else None
+                values = [
+                    rank,
+                    item.name,
+                    item.address,
+                    item.phone,
+                    item.straight_km,
+                    item.drive_km,
+                    item.drive_min,
+                    item.feasibility,
+                    item.hourly_capacity_m3,
+                    eff_cap,
+                    item.mixer_trucks,
+                    item.source_type,
+                    "지도보기" if (item.place_url or (item.lat and item.lng)) else "",
+                    item.extra_note,
+                ]
+            else:
+                values = [
+                    rank,
+                    item.name,
+                    item.address,
+                    item.phone,
+                    item.straight_km,
+                    item.drive_km,
+                    item.drive_min,
+                    item.feasibility,
+                    item.source_type,
+                    item.permit_purpose,
+                    item.permit_area_m2,
+                    item.permit_volume,
+                    "지도보기" if (item.place_url or (item.lat and item.lng)) else "",
+                    item.extra_note,
+                ]
             for c_idx, val in enumerate(values, start=1):
                 cell = ws.cell(row=r, column=c_idx, value=val)
                 cell.font = body_font
                 cell.border = border
-                if c_idx in (1, 5, 6, 7, 11, 12):
+                num_cols = (1, 5, 6, 7, 9, 10, 11) if is_rm else (1, 5, 6, 7, 11, 12)
+                fmt_cols = (9, 10, 11) if is_rm else (11, 12)
+                if c_idx in num_cols:
                     cell.alignment = Alignment(horizontal="right" if c_idx != 1 else "center")
-                if c_idx in (11, 12) and val is not None:
+                if c_idx in fmt_cols and val is not None:
                     cell.number_format = "#,##0"
                 if c_idx == 8:
                     cell.alignment = Alignment(horizontal="center")
@@ -1650,7 +1831,7 @@ def export_excel(
                     cell.font = link_font
                     cell.alignment = Alignment(horizontal="center")
 
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}{max(1, len(cat_items) + 1)}"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(cur_headers))}{max(1, len(cat_items) + 1)}"
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)

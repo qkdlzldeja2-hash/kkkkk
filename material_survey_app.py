@@ -28,6 +28,7 @@ from material_source_survey import (
     KakaoAPIClient,
     MaterialSource,
     deduplicate_sources,
+    enrich_remicon_capacities,
     evaluate_feasibility,
     export_excel,
     export_illustrator_ai,
@@ -109,14 +110,24 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
     )
     rows = []
     for rank, item in enumerate(items, start=1):
-        rows.append(
+        row_data = {
+            "순위": rank,
+            "업체명": item.name,
+            "1차 판정": item.feasibility,
+            "실주행거리(km)": item.drive_km,
+            "소요시간(분)": item.drive_min,
+            "직선거리(km)": item.straight_km,
+        }
+        if category == "레미콘":
+            row_data["시간당 생산능력(m³/hr)"] = item.hourly_capacity_m3
+            row_data["유효 출하능력(80%)"] = (
+                round(item.hourly_capacity_m3 * 0.8, 1)
+                if item.hourly_capacity_m3 is not None
+                else None
+            )
+            row_data["믹서트럭(대)"] = item.mixer_trucks
+        row_data.update(
             {
-                "순위": rank,
-                "업체명": item.name,
-                "1차 판정": item.feasibility,
-                "실주행거리(km)": item.drive_km,
-                "소요시간(분)": item.drive_min,
-                "직선거리(km)": item.straight_km,
                 "주소": item.address,
                 "전화번호": item.phone,
                 "데이터 출처": item.source_type,
@@ -126,6 +137,7 @@ def sources_to_dataframe(sources: List[MaterialSource], category: str) -> pd.Dat
                 "카카오맵": item.place_url or (f"https://map.kakao.com/link/map/{quote(item.name.replace(',', ' '))},{item.lat},{item.lng}" if (item.lat and item.lng) else None),
             }
         )
+        rows.append(row_data)
     return pd.DataFrame(rows)
 
 
@@ -174,7 +186,8 @@ def _write_saved_projects(projects: List[Dict]) -> None:
 
 
 def _rebuild_result_from_project(proj: Dict) -> Dict:
-    sources = [MaterialSource(**s) for s in proj.get("sources", [])]
+    valid_fields = set(MaterialSource.__dataclass_fields__.keys())
+    sources = [MaterialSource(**{k: v for k, v in s.items() if k in valid_fields}) for s in proj.get("sources", [])]
     site_name = proj.get("site_name") or proj.get("project_name") or "건설공사 현장"
     site_address = proj.get("site_address", "")
     site_lat = float(proj.get("site_lat", 0.0))
@@ -183,6 +196,7 @@ def _rebuild_result_from_project(proj: Dict) -> Dict:
     raw_selected = proj.get("selected_categories") or list(MATERIAL_CATEGORIES.keys())
     selected_categories = [c for c in raw_selected if c in MATERIAL_CATEGORIES] or list(MATERIAL_CATEGORIES.keys())
     sources = [s for s in sources if s.category in MATERIAL_CATEGORIES]
+    enrich_remicon_capacities(sources, find_bundled_db_file("remicon_capacity_db"))
 
     safe_site = re.sub(r"[^0-9a-zA-Z가-힣_-]", "_", proj.get("project_name") or site_name)
     excel_filename = f"{safe_site}_재료원기초조사_{int(radius_km)}km.xlsx"
@@ -266,6 +280,7 @@ def run_survey_pipeline(
     bundled_agris_path: Path | None,
     bundled_ascon_path: Path | None,
     bundled_remicon_path: Path | None,
+    bundled_remicon_cap_path: Path | None,
     bundled_tocycle_path: Path | None,
 ) -> Dict:
     cache_path = Path(tempfile.gettempdir()) / "material_survey_geocode_cache.json"
@@ -422,6 +437,9 @@ def run_survey_pipeline(
                 p.unlink(missing_ok=True)
 
         merged = deduplicate_sources(all_sources)
+        remicon_cap_matched = enrich_remicon_capacities(merged, bundled_remicon_cap_path)
+        if remicon_cap_matched > 0:
+            st.write(f"→ 한국레미콘공업협회(KRMCA) 공식 시간당 생산능력 매칭 완료: {remicon_cap_matched}개소")
         st.write(f"→ 중복 병합 완료: 총 {len(merged)}개소 (제조공장·채취장)")
 
         st.write("4/5 카카오모빌리티 자동차 길찾기 API로 실주행거리·소요시간 계산 중...")
@@ -567,6 +585,9 @@ with st.sidebar:
     bundled_remicon_path = find_bundled_db_file("remicon_db")
     if bundled_remicon_path is not None:
         st.success(f"전국등록공장 레미콘 내장 DB 자동 연결됨 ({bundled_remicon_path.name})")
+    bundled_remicon_cap_path = find_bundled_db_file("remicon_capacity_db")
+    if bundled_remicon_cap_path is not None:
+        st.success(f"레미콘 시간당 생산능력 공식 DB 자동 연결됨 ({bundled_remicon_cap_path.name})")
     bundled_ascon_path = find_bundled_db_file("ascon_db")
     if bundled_ascon_path is not None:
         st.success(f"한국아스콘공업협동조합연합회 내장 DB 자동 연결됨 ({bundled_ascon_path.name})")
@@ -591,7 +612,7 @@ with st.sidebar:
 
 
 st.title("🏗️ 건설공사 재료원 기초조사 자동화")
-st.caption("공식 내장 DB(레미콘·아스콘·골재·토석정보공유시스템) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v26 적용됨]")
+st.caption("공식 내장 DB(레미콘·생산능력·아스콘·골재·토석정보공유시스템) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v27 적용됨]")
 
 main_tab_survey, main_tab_archive = st.tabs(["🔍 재료원 조사 결과", "🗂️ 저장된 프로젝트 관리"])
 
@@ -619,6 +640,7 @@ if run_clicked:
                 bundled_agris_path=bundled_agris_path,
                 bundled_ascon_path=bundled_ascon_path,
                 bundled_remicon_path=bundled_remicon_path,
+                bundled_remicon_cap_path=bundled_remicon_cap_path,
                 bundled_tocycle_path=bundled_tocycle_path,
             )
         except Exception as exc:
@@ -761,6 +783,86 @@ with main_tab_survey:
                 if df.empty:
                     st.info(f"반경 {result['radius_km']:.0f}km 이내에서 검색된 {cat} 생산공장이 없습니다.")
                 else:
+                    if cat == "레미콘":
+                        rm_sources = [s for s in sources if s.category == "레미콘"]
+                        with st.container(border=True):
+                            st.markdown("#### 📊 레미콘 시간당 생산량 분석 (한국레미콘공업협회 공식 설비 기준)")
+                            an_c1, an_c2, an_c3 = st.columns([1.4, 1.4, 1.2])
+                            with an_c1:
+                                time_scope = st.selectbox(
+                                    "분석 대상 운반시간 기준",
+                                    options=["60분 이내 (적정)", "90분 이내 (주의 포함)", "반경 내 전체"],
+                                    index=0,
+                                    key="rm_cap_time_scope",
+                                )
+                            with an_c2:
+                                util_pct = st.slider(
+                                    "출하 가동률 (%) · 국토부 기준 80%",
+                                    min_value=50,
+                                    max_value=100,
+                                    value=80,
+                                    step=5,
+                                    key="rm_cap_util_pct",
+                                )
+                            with an_c3:
+                                target_pour = st.number_input(
+                                    "현장 목표 타설량 (m³/hr)",
+                                    min_value=10,
+                                    max_value=2000,
+                                    value=120,
+                                    step=10,
+                                    key="rm_cap_target_pour",
+                                )
+
+                            if time_scope == "60분 이내 (적정)":
+                                scoped_rm = [s for s in rm_sources if s.drive_min is not None and s.drive_min <= 60.0]
+                            elif time_scope == "90분 이내 (주의 포함)":
+                                scoped_rm = [s for s in rm_sources if s.drive_min is not None and s.drive_min <= 90.0]
+                            else:
+                                scoped_rm = rm_sources
+
+                            matched_rm = [s for s in scoped_rm if s.hourly_capacity_m3 is not None]
+                            total_cap = sum(s.hourly_capacity_m3 for s in matched_rm if s.hourly_capacity_m3 is not None)
+                            eff_cap = total_cap * (util_pct / 100.0)
+                            daily_cap = eff_cap * 8.0
+                            total_trucks = sum(s.mixer_trucks for s in scoped_rm if s.mixer_trucks is not None)
+                            ratio_str = f"목표 대비 {eff_cap / target_pour:.1f}배" if target_pour > 0 else ""
+
+                            km1, km2, km3, km4 = st.columns(4)
+                            km1.metric("생산능력 확인 공장", f"{len(matched_rm)} / {len(scoped_rm)}개소")
+                            km2.metric("합산 시간당 생산능력", f"{total_cap:,.0f} m³/hr")
+                            km3.metric(
+                                f"유효 출하능력 ({util_pct}%)",
+                                f"{eff_cap:,.0f} m³/hr",
+                                delta=f"1일(8h) {daily_cap:,.0f} m³",
+                            )
+                            km4.metric(
+                                "보유 믹서트럭 합계",
+                                f"{total_trucks:,}대",
+                                delta=ratio_str if eff_cap >= target_pour else f"목표 대비 부족 ({ratio_str})",
+                                delta_color="normal" if eff_cap >= target_pour else "inverse",
+                            )
+
+                            if matched_rm:
+                                chart_rows = sorted(
+                                    matched_rm,
+                                    key=lambda x: x.hourly_capacity_m3 or 0.0,
+                                    reverse=True,
+                                )[:15]
+                                chart_df = pd.DataFrame(
+                                    {
+                                        "업체명": [s.name for s in chart_rows],
+                                        "시간당 생산능력(m³/hr)": [s.hourly_capacity_m3 for s in chart_rows],
+                                        f"유효 출하능력({util_pct}%)": [
+                                            round((s.hourly_capacity_m3 or 0.0) * (util_pct / 100.0), 1)
+                                            for s in chart_rows
+                                        ],
+                                    }
+                                ).set_index("업체명")
+                                st.bar_chart(chart_df, height=280)
+                            else:
+                                st.caption("선택된 운반시간 조건에 생산능력 정보가 매칭된 공장이 없습니다. 운반시간 기준을 넓혀 확인해 보세요.")
+
                     st.dataframe(
                         df,
                         use_container_width=True,
@@ -768,6 +870,9 @@ with main_tab_survey:
                         column_config={
                             "카카오맵": st.column_config.LinkColumn("카카오맵", display_text="지도보기"),
                             "허가량": st.column_config.NumberColumn("허가량", format="%,.0f"),
+                            "시간당 생산능력(m³/hr)": st.column_config.NumberColumn("시간당 생산능력(m³/hr)", format="%,.0f"),
+                            "유효 출하능력(80%)": st.column_config.NumberColumn("유효 출하능력(80%)", format="%,.1f"),
+                            "믹서트럭(대)": st.column_config.NumberColumn("믹서트럭(대)", format="%,.0f"),
                         },
                     )
     else:
