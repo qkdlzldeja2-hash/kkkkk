@@ -151,100 +151,12 @@ EXCLUDE_CATEGORY_PATTERNS = [
 ]
 
 OFFICE_ADDRESS_REGEX = re.compile(
-    r"(\d+\s*층|\d+\s*호|제?[가-힣a-zA-Z]?\d+호|\d+\s*동\s*\d+|지하\s*\d+|B\d+|\d+F\b|빌딩|타워|오피스|씨티텔|시티텔|지식산업|비즈니스센터|테크노|프라자|플라자|상가|아파트|빌라|맨션|멘션|원룸|주택|하우스|팰리스|하이츠|리젠시|센트럴|스퀘어|아케이드|회관|코아|아이테코|밸리|사옥|주상복합|근린생활|테헤란로|여의대로|세종대로|종로)"
-)
-
-OFFICE_BUILDING_NAME_REGEX = re.compile(
-    r"(빌딩|타워|오피스|상가|아파트|빌라|맨션|멘션|프라자|플라자|센터|밸리|하우스|팰리스|하이츠|스퀘어|회관|테코|파크|리빙텔|원룸|모텔|호텔|은행|병원|의원|교회|학교|주민센터|읍사무소|면사무소|시청|군청|구청|코아|아케이드|주상복합)"
-)
-
-PLANT_BUILDING_NAME_REGEX = re.compile(
-    r"(공장|플랜트|석산(?!업)|채석|쇄석|골재|크라샤|크러셔|파쇄|선별|야적장|산업단지|산단|농공단지|석재단지|레미콘|아스콘)"
-)
-
-AGRIS_PLANT_NAME_REGEX = re.compile(
-    r"(크라샤|크러셔|쇄석|파쇄|선별|석산(?!업)|채석|골재|순환골재|재생골재|석재|모래|자갈|공장|플랜트|채취장|야적장|광업|광산|석회|레미콘|아스콘)"
-)
-
-AGRIS_EXPLICIT_PLANT_REGEX = re.compile(
-    r"(크라샤|크러셔|쇄석장|채석장|석산(?!업)|파쇄장|선별장|골재공장|채취장|야적장|플랜트|공장|광산)"
-)
-
-AGRIS_STRICT_SITE_REGEX = re.compile(
-    r"(산\s*\d+|산업단지|산단|농공단지|석재단지|공단)"
-)
-
-AGRIS_NON_PLANT_NAME_REGEX = re.compile(
-    r"(본사|사무실|사무소|영업소|지사|지점|출장소|연구소|대리점|해운|선박|해상|항만|물류|운송|운수|통운|중기|크레인|임대|렌탈|유통|상사|무역|도매|판매|건재|철물|종합건설|건설|토건|엔지니어링|설계|감리|컨설팅|인력|용역|철거|TEST|테스트)",
-    re.IGNORECASE,
+    r"(\d+\s*층|\d+\s*호|\d+\s*동\s*\d+\s*호|지하\s*\d+|빌딩|타워|오피스텔|씨티텔|시티텔|지식산업센터|비즈니스센터|테크노밸리|프라자|플라자|상가|아파트|테헤란로|여의대로|세종대로|종로)"
 )
 
 INDUSTRIAL_OR_RURAL_ADDR_REGEX = re.compile(
-    r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|석재단지|공단|공업|기계단지|물류단지)"
+    r"(읍\s|면\s|리\s|산\s*\d+|산업단지|산단|농공단지|공단|공업|기계단지|물류단지)"
 )
-
-
-def is_office_building_name(building_name: str) -> bool:
-    """카카오 지오코딩으로 확인된 건물명이 일반 사무실·상가·주거용 건물인지 판정합니다."""
-    bname = str(building_name or "").strip()
-    if not bname:
-        return False
-    if PLANT_BUILDING_NAME_REGEX.search(bname):
-        return False
-    return bool(OFFICE_BUILDING_NAME_REGEX.search(bname))
-
-
-def is_agris_production_plant(
-    name: str,
-    address: str,
-    building_name: str = "",
-    mountain_yn: str = "",
-    filter_mode: str = "strict",
-) -> bool:
-    """
-    AGRIS 등록 골재채취업체 중 일반 사무실·해운·중개·건설사를 제외하고
-    크라샤·파쇄기·선별기·채석장 등 실제 골재 생산공장/채취장인지 판정합니다.
-    """
-    mode = filter_mode or "strict"
-    if mode == "off":
-        return True
-
-    name_str = str(name or "").strip()
-    addr_str = str(address or "").strip()
-    bname_str = str(building_name or "").strip()
-    if not name_str or not addr_str:
-        return False
-    if "test" in name_str.lower() or "테스트" in name_str:
-        return False
-    if any(w in name_str for w in HARD_OFFICE_KEYWORDS):
-        return False
-    if OFFICE_ADDRESS_REGEX.search(addr_str):
-        return False
-    if is_office_building_name(bname_str):
-        return False
-
-    if mode == "normal":
-        return True
-
-    # strict 모드: 비생산(해운·운송·건설·유통 등) 업체는 명시적 공장/골재명이 없으면 제외
-    if AGRIS_NON_PLANT_NAME_REGEX.search(name_str) and not AGRIS_EXPLICIT_PLANT_REGEX.search(name_str) and "골재" not in name_str:
-        return False
-
-    is_mountain = str(mountain_yn or "").upper() == "Y"
-    has_strict_site = is_mountain or bool(AGRIS_STRICT_SITE_REGEX.search(addr_str))
-    has_rural_site = has_strict_site or bool(INDUSTRIAL_OR_RURAL_ADDR_REGEX.search(addr_str))
-    has_plant_name = bool(AGRIS_PLANT_NAME_REGEX.search(name_str))
-    has_explicit_plant = bool(AGRIS_EXPLICIT_PLANT_REGEX.search(name_str)) or bool(
-        bname_str and PLANT_BUILDING_NAME_REGEX.search(bname_str)
-    )
-
-    if has_strict_site:
-        return True
-    if has_plant_name and has_rural_site:
-        return True
-    if has_explicit_plant:
-        return True
-    return False
 
 
 # =============================================================================
@@ -673,9 +585,7 @@ class KakaoAPIClient:
             return None
 
         doc = docs[0]
-        road_info = doc.get("road_address") or {}
-        jibun_info = doc.get("address") or {}
-        addr_info = jibun_info or road_info or {}
+        addr_info = doc.get("address") or doc.get("road_address") or {}
         result = {
             "lat": float(doc["y"]),
             "lng": float(doc["x"]),
@@ -684,8 +594,6 @@ class KakaoAPIClient:
             "address": doc.get("road_address_name")
             or doc.get("address_name")
             or clean_addr,
-            "building_name": str(road_info.get("building_name") or "").strip(),
-            "mountain_yn": str(jibun_info.get("mountain_yn") or "").strip(),
         }
         self.geocode_cache[clean_addr] = result
         return result
@@ -892,9 +800,6 @@ def load_quarry_csv(
         geo_query = re.sub(r"외\s*\d+필.*$|등\s*\d+필.*$", "", raw_addr).strip()
         geo = api.geocode(geo_query)
         if not geo:
-            continue
-        if filter_mode != "off" and is_office_building_name(geo.get("building_name", "")):
-            excluded_offices += 1
             continue
 
         dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
@@ -1255,9 +1160,6 @@ def load_tocycle_file(
         geo = api.geocode(geo_query)
         if not geo:
             continue
-        if filter_mode != "off" and is_office_building_name(geo.get("building_name", "")):
-            excluded_offices += 1
-            continue
 
         dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
         if dist > radius_km:
@@ -1315,114 +1217,6 @@ def load_agris_file(
         filter_mode=filter_mode,
         source_label="골재정보시스템(AGRIS)",
     )
-
-
-def load_agris_gather_file(
-    file_path: str | Path,
-    api: KakaoAPIClient,
-    site_lat: float,
-    site_lng: float,
-    site_sido: str,
-    radius_km: float,
-    filter_mode: str = "strict",
-) -> Tuple[List[MaterialSource], int]:
-    """
-    AGRIS 전국 골재채취업체 DB(agris_gather_db.csv)를 읽어
-    일반 사무실·상가·비생산 업체를 철저히 제외하고 크라샤·채석장·쇄석장·산단 입주 공장 등
-    실제 골재 생산공장/채취장만 반경 내 MaterialSource로 반환합니다.
-    """
-    df = read_table_file(file_path)
-    col_name = pick_column(df, ["업체명", "사업체명", "상호", "회사명"])
-    col_addr = pick_column(df, ["주소", "소재지", "도로명주소", "지번주소"])
-    col_phone = pick_column(df, ["전화번호", "연락처", "대표전화"])
-    col_ceo = pick_column(df, ["대표자", "대표자명"])
-    col_type = pick_column(df, ["등록업종", "구분", "업종"])
-
-    if not col_name or not col_addr:
-        return [], 0
-
-    neighbors = get_neighbor_sidos(site_sido)
-    if neighbors:
-        pattern = "|".join(neighbors)
-        df = df[df[col_addr].astype(str).str.contains(pattern, na=False)]
-
-    sources: List[MaterialSource] = []
-    excluded_offices = 0
-    seen_local = set()
-
-    for _, row in df.iterrows():
-        name = str(row.get(col_name) or "").strip()
-        raw_addr = str(row.get(col_addr) or "").strip()
-        if not name or not raw_addr or name.lower() == "nan" or raw_addr.lower() == "nan":
-            continue
-
-        dedup_key = (normalize_name(name), raw_addr)
-        if dedup_key in seen_local:
-            continue
-        seen_local.add(dedup_key)
-
-        # 1차 사전 필터: 명백한 사무실·비생산 업체는 지오코딩 전 즉시 제외
-        if not is_agris_production_plant(name, raw_addr, filter_mode=filter_mode):
-            excluded_offices += 1
-            continue
-
-        geo_query = re.sub(r"외\s*\d+필.*$|등\s*\d+필.*$", "", raw_addr).strip()
-        geo = api.geocode(geo_query)
-        if not geo:
-            continue
-
-        # 2차 지오코딩 후 필터: 카카오 건물명(빌딩·오피스텔·상가·아파트 등)으로 사무실 건물 최종 차단
-        bname = geo.get("building_name", "")
-        mountain_yn = geo.get("mountain_yn", "")
-        if not is_agris_production_plant(
-            name,
-            raw_addr,
-            building_name=bname,
-            mountain_yn=mountain_yn,
-            filter_mode=filter_mode,
-        ):
-            excluded_offices += 1
-            continue
-
-        dist = haversine_km(site_lat, site_lng, geo["lat"], geo["lng"])
-        if dist > radius_km:
-            continue
-
-        raw_type = str(row.get(col_type) or "").strip() if col_type else "골재채취업"
-        cat = _classify_tocycle_category(raw_type, name, "")
-        if not cat:
-            cat = "골재"
-        if cat == "골재" and (str(mountain_yn).upper() == "Y" or re.search(r"산\s*\d+", raw_addr)):
-            cat = "석산골재"
-
-        phone = str(row.get(col_phone) or "").strip() if col_phone and pd.notna(row.get(col_phone)) else ""
-        if phone.lower() == "nan":
-            phone = ""
-        ceo = str(row.get(col_ceo) or "").strip() if col_ceo and pd.notna(row.get(col_ceo)) else ""
-        notes = ["AGRIS 생산공장·채취장"]
-        if ceo and ceo.lower() != "nan":
-            notes.append(f"대표: {ceo}")
-        if bname:
-            notes.append(f"시설: {bname}")
-
-        kakao_link = f"https://map.kakao.com/link/map/{quote(name.replace(',', ' '))},{geo['lat']},{geo['lng']}"
-        sources.append(
-            MaterialSource(
-                category=cat,
-                name=name,
-                address=raw_addr,
-                lat=geo["lat"],
-                lng=geo["lng"],
-                phone=phone,
-                source_type="골재정보시스템(AGRIS 공장)",
-                place_url=kakao_link,
-                straight_km=round(dist, 2),
-                extra_note=" / ".join(notes),
-            )
-        )
-
-    api.save_cache()
-    return sources, excluded_offices
 
 
 
