@@ -36,10 +36,12 @@ from material_source_survey import (
     export_radius_map,
     fetch_krmc_remicon_sources,
     haversine_km,
+    is_agris_production_plant,
     is_noise_place,
     load_factory_csv,
     load_quarry_csv,
     load_agris_file,
+    load_agris_gather_file,
     load_ascon_file,
     load_remicon_file,
     load_tocycle_file,
@@ -414,13 +416,13 @@ def run_survey_pipeline(
                 all_sources.extend(ag_items)
 
             if "agris" not in uploaded_kinds and bundled_agris_gather_path is not None and bundled_agris_gather_path.exists():
-                ag2_items, ag2_excl = load_agris_file(
+                ag2_items, ag2_excl = load_agris_gather_file(
                     bundled_agris_gather_path, api, site_lat, site_lng, site_sido, radius_km, filter_mode=filter_mode
                 )
                 ag2_items = [x for x in ag2_items if x.category in selected_categories]
                 agris_count += len(ag2_items)
                 filtered_out_count += ag2_excl
-                st.write(f"→ AGRIS 전국 골재채취업체 내장 DB {len(ag2_items)}개소 반영 (사무실 {ag2_excl}건 제외)")
+                st.write(f"→ AGRIS 전국 골재채취업체(실제 공장·채취장) {len(ag2_items)}개소 반영 (사무실·비생산 {ag2_excl}건 제외)")
                 all_sources.extend(ag2_items)
 
             if "tocycle" not in uploaded_kinds and bundled_tocycle_path is not None and bundled_tocycle_path.exists():
@@ -609,7 +611,7 @@ with st.sidebar:
 
 
 st.title("🏗️ 건설공사 재료원 기초조사 자동화")
-st.caption("공식 내장 DB(레미콘·아스콘·골재·AGRIS 전국 골재채취업체) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v25 적용됨]")
+st.caption("공식 내장 DB(레미콘·아스콘·골재·AGRIS 전국 골재채취업체) + 카카오 길찾기 API로 실제 생산공장·채취장의 실주행거리와 소요시간을 산출하고, 일러스트(.ai)·한글 보고서(.hwpx)를 자동 생성합니다. [최신버전 v26 적용됨]")
 
 main_tab_survey, main_tab_agris, main_tab_archive = st.tabs([
     "🔍 재료원 조사 결과",
@@ -887,6 +889,13 @@ with main_tab_agris:
         agris_df = _load_agris_gather_df(str(bundled_agris_gather_path))
         sido_list = ["전국(전체)"] + sorted([s for s in agris_df["시도"].unique().tolist() if s])
 
+        only_plants = st.checkbox(
+            "🏭 실제 골재 생산공장·채취장만 보기 (크라샤·석산·산단 중심 / 사무실·상가·비생산 업체 제외)",
+            value=True,
+            key="agris_only_plants_chk",
+            help="체크하면 사무실·빌딩·상가·해운·일반건설사 등을 제외하고 실제 골재 생산공장 및 채취장으로 판별된 업체만 표시합니다. 재료원 기초조사 실행 시에도 이 기준이 자동 적용됩니다.",
+        )
+
         f_col1, f_col2, f_col3 = st.columns([1.4, 2.4, 1.2])
         with f_col1:
             sel_sido = st.selectbox("시/도 선택", options=sido_list, index=0, key="agris_sido_filter")
@@ -899,6 +908,12 @@ with main_tab_agris:
         with f_col3:
             st.write("")
             agris_view_df = agris_df.copy()
+            if only_plants:
+                plant_mask = [
+                    is_agris_production_plant(nm, ad, filter_mode="strict")
+                    for nm, ad in zip(agris_view_df["업체명"], agris_view_df["주소"])
+                ]
+                agris_view_df = agris_view_df[plant_mask]
             if sel_sido != "전국(전체)":
                 agris_view_df = agris_view_df[agris_view_df["시도"] == sel_sido]
             if agris_q.strip():
